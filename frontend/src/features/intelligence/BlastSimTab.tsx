@@ -82,7 +82,7 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
           {loading ? "Tracing impact…" : "Simulate blast radius"}
         </Button>
       </form>
-      <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: 14 }}>
+      <div className="scroll-area" style={{ flex: 1, padding: 14 }}>
         {!result && (
           <div className="muted" style={{ textAlign: "center", padding: "28px 8px", fontSize: 12, lineHeight: 1.6 }}>
             Select a graph node, describe a change, and run a simulation.

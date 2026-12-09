@@ -138,7 +138,7 @@ export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div style={{ flex: 1, overflow: "auto", padding: 15 }}>
+      <div className="scroll-area" style={{ flex: 1, padding: 15 }}>
         {!answer && !loading && (
           <div style={{ marginTop: 16 }}>
             <div style={{ color: "#67e8f9", marginBottom: 9 }}><MaterialIcon name="auto_awesome" /></div>

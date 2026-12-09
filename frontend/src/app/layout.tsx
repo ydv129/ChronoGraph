@@ -35,6 +35,11 @@ const globalStyles = `
   .badge { display:inline-flex; align-items:center; gap:6px; border:1px solid #334155; border-radius:999px; padding:4px 9px; color:#cbd5e1; background:rgba(15,23,42,.6); font-size:11px; }
   .muted { color:var(--muted); }
   .divider { height:1px; background:rgba(51,65,85,.62); }
+  .scroll-area { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; scrollbar-width:thin; scrollbar-color:#475569 rgba(15,23,42,.78); }
+  .scroll-area::-webkit-scrollbar { width:12px; height:12px; }
+  .scroll-area::-webkit-scrollbar-track { background:rgba(15,23,42,.78); border-radius:999px; }
+  .scroll-area::-webkit-scrollbar-thumb { background:#475569; border:3px solid #0f172a; border-radius:999px; }
+  .scroll-area::-webkit-scrollbar-thumb:hover { background:#22d3ee; }
   .focus-ring:focus-visible { outline:1px solid #06b6d4; outline-offset:2px; }
   .react-flow__attribution { display:none; }
   .react-flow__controls { border:1px solid #334155!important; box-shadow:none!important; }

@@ -120,28 +120,36 @@ export function CodeEditorPane({ repositoryId }: { repositoryId: string }) {
         </div>
       )}
       {file && (
-        <div style={{ height: "calc(100% - 48px)", minHeight: 300, display: "flex", flexDirection: "column" }}>
-          <MonacoEditor
-            height="100%"
-            theme="vs-dark"
-            path={file.file_path}
-            value={draft}
-            language={editorLanguage(file.file_path)}
-            options={{
-              readOnly: !editable,
-              minimap: { enabled: false },
-              fontFamily: '"JetBrains Mono", monospace',
-              fontSize: 12,
-              lineNumbers: "on",
-              scrollBeyondLastLine: false,
-              automaticLayout: true,
-              renderLineHighlight: "line",
-            }}
-            onChange={(value) => setDraft(value ?? "")}
-            onMount={handleEditorMount}
-          />
+        <div style={{ height: "calc(100% - 48px)", minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <div style={{ flex: 1, minHeight: 0 }}>
+            <MonacoEditor
+              height="100%"
+              theme="vs-dark"
+              path={file.file_path}
+              value={draft}
+              language={editorLanguage(file.file_path)}
+              options={{
+                readOnly: !editable,
+                minimap: { enabled: false },
+                fontFamily: '"JetBrains Mono", monospace',
+                fontSize: 12,
+                lineNumbers: "on",
+                scrollBeyondLastLine: false,
+                scrollbar: {
+                  vertical: "visible",
+                  verticalScrollbarSize: 14,
+                  horizontalScrollbarSize: 12,
+                  alwaysConsumeMouseWheel: false,
+                },
+                automaticLayout: true,
+                renderLineHighlight: "line",
+              }}
+              onChange={(value) => setDraft(value ?? "")}
+              onMount={handleEditorMount}
+            />
+          </div>
           <Collapsible open={blameOpen}>
-            <div style={{ maxHeight: 190, overflow: "auto", borderTop: "1px solid #1e293b", padding: 12 }}>
+            <div className="scroll-area" style={{ maxHeight: 190, borderTop: "1px solid #1e293b", padding: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 9 }}>
                 <strong>Git blame · recent history</strong>
                 {file.bus_factor_warning && <Badge className="muted">Bus factor warning</Badge>}

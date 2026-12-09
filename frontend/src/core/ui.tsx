@@ -149,6 +149,7 @@ export function ResizableThreePane({
   const containerRef = useRef<HTMLDivElement>(null);
   const [leftPercent, setLeftPercent] = useState(25);
   const [centerPercent, setCenterPercent] = useState(44);
+  const rightPercent = 100 - leftPercent - centerPercent;
 
   function startResize(event: React.PointerEvent<HTMLDivElement>, divider: 0 | 1) {
     event.preventDefault();
@@ -162,12 +163,17 @@ export function ResizableThreePane({
     const move = (pointerEvent: PointerEvent) => {
       const shift = ((pointerEvent.clientX - startX) / bounds.width) * 100;
       if (divider === 0) {
-        const nextLeft = Math.min(42, Math.max(18, initialLeft + shift));
-        setLeftPercent(nextLeft);
-        setCenterPercent(Math.min(60, Math.max(30, initialCenter - shift)));
+        const minShift = Math.max(18 - initialLeft, initialCenter - 60);
+        const maxShift = Math.min(42 - initialLeft, initialCenter - 30);
+        const nextShift = Math.min(maxShift, Math.max(minShift, shift));
+        setLeftPercent(initialLeft + nextShift);
+        setCenterPercent(initialCenter - nextShift);
       } else {
         setCenterPercent(
-          Math.min(60, Math.max(30, initialCenter + shift)),
+          Math.min(
+            100 - leftPercent - 20,
+            Math.min(60, Math.max(30, initialCenter + shift)),
+          ),
         );
       }
     };
@@ -185,7 +191,7 @@ export function ResizableThreePane({
       className="workspace-grid"
       style={{
         display: "grid",
-        gridTemplateColumns: `${leftPercent}fr 6px ${centerPercent}fr 6px 1fr`,
+        gridTemplateColumns: `minmax(0, ${leftPercent}fr) 6px minmax(0, ${centerPercent}fr) 6px minmax(0, ${rightPercent}fr)`,
         gap: 8,
         minHeight: 0,
         height: "100%",
