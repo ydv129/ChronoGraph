@@ -1,0 +1,58 @@
+# ============================================================================
+# CHRONOGRAPH ENTERPRISE MONOREPO .gitignore
+# ============================================================================
+
+# --- 1. SECRETS, KEYS & WAF CREDENTIALS (NEVER COMMIT) ---
+.env
+.env.*
+!.env.example
+!.env.local.example
+*.pem
+*.key
+.htpasswd
+infra/nginx/.htpasswd
+
+# --- 2. EPHEMERAL GIT SANDBOXES & VECTOR DATA ---
+/tmp/
+chronograph_sbx_*
+milvus_data/
+prometheus_data/
+grafana_data/
+*.zip
+
+# --- 3. PYTHON BACKEND (FastAPI / Pytest / Ruff / UV) ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# --- 4. NEXT.JS 15 FRONTEND (Node / Turbo / Vercel) ---
+node_modules/
+.next/
+out/
+.vercel/
+.turbo/
+next-env.d.ts
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- 5. IDE & OS ARTIFACTS ---
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,49 @@
+{
+  "name": "chronograph-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "lint": "next lint"
+  },
+  "eslintConfig": {
+    "extends": ["next/core-web-vitals", "next/typescript"],
+    "rules": {
+      "@next/next/no-page-custom-font": "off"
+    }
+  },
+  "dependencies": {
+    "@monaco-editor/react": "4.7.0",
+    "@xyflow/react": "12.6.4",
+    "clsx": "2.1.1",
+    "elkjs": "0.9.3",
+    "framer-motion": "12.43.0",
+    "monaco-editor": "0.52.2",
+    "next": "15.5.29",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "tailwind-merge": "3.2.0",
+    "zod": "4.6.7",
+    "zustand": "5.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.13.10",
+    "@types/react": "19.0.10",
+    "@types/react-dom": "19.0.4",
+    "autoprefixer": "10.4.21",
+    "eslint": "9.22.0",
+    "eslint-config-next": "15.5.29",
+    "postcss": "8.5.34",
+    "tailwindcss": "3.4.17",
+    "typescript": "5.8.2"
+  },
+  "overrides": {
+    "postcss": "8.5.34"
+  }
+}
