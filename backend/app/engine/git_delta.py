@@ -1,11 +1,7 @@
-"""
-Innovations #2, #3 & #6:
-1. Merkle / Git-Blob SHA-1 Delta Diffing (<500ms incremental commit updates).
-2. Temporal Line-Bounded Git Blame (`git log -L start,end:file -n 3`).
-3. Zero-Cost Bus-Factor (`Unique Authors == 1`) & Churn Hotspot (`Commits >= 3`) Detector.
-"""
+import hashlib
 from pathlib import Path
 from git import Repo
+from fastapi import HTTPException
 
 from app.core.config import settings
 from app.core.schemas import GitBlameCommitDTO
@@ -13,15 +9,7 @@ from app.core.telemetry import DELTA_SKIPPED_FILES_TOTAL
 
 SUPPORTED_EXTENSIONS = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java"}
 IGNORED_DIRS = {
-    ".git",
-    "node_modules",
-    "venv",
-    ".venv",
-    "dist",
-    "build",
-    ".next",
-    "__pycache__",
-    "vendor",
+    ".git", "node_modules", "venv", ".venv", "dist", "build", ".next", "__pycache__", "vendor",
 }
 
 
@@ -29,37 +17,45 @@ def compute_delta_files(
     repo_dir: Path, cached_shas: dict[str, str]
 ) -> tuple[str, dict[str, str], list[str], list[str]]:
     """
-    Walks the Git HEAD commit tree to extract deterministic Git blob SHA-1 hashes.
-    Compares against Upstash Redis `cached_shas` to identify ONLY modified/added files.
-    Returns: (head_commit_sha, current_sha_map, changed_files, skipped_files).
+    Uses `git rev-parse HEAD` (immune to GitPython packed-refs shallow clone bugs)
+    and walks the cloned sandbox directory directly to compute deterministic SHA-1 hashes.
     """
     git_repo = Repo(str(repo_dir))
-    head_commit_sha = git_repo.head.commit.hexsha
+    try:
+        head_commit_sha = git_repo.git.rev_parse("HEAD").strip()
+    except Exception:
+        head_commit_sha = "HEAD"
 
     current_sha_map: dict[str, str] = {}
     changed_files: list[str] = []
     skipped_files: list[str] = []
 
-    for blob in git_repo.head.commit.tree.traverse():
-        if blob.type != "blob":
+    for file_path in repo_dir.rglob("*"):
+        if not file_path.is_file():
             continue
-        rel_path = str(blob.path)
-        parts = set(Path(rel_path).parts)
-        if parts & IGNORED_DIRS:
+        rel_path = str(file_path.relative_to(repo_dir))
+        if set(Path(rel_path).parts) & IGNORED_DIRS:
             continue
-        ext = Path(rel_path).suffix.lower()
-        if ext not in SUPPORTED_EXTENSIONS:
+        if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             continue
-        if blob.size > settings.MAX_FILE_SIZE_BYTES:
+        size = file_path.stat().st_size
+        if size == 0 or size > settings.MAX_FILE_SIZE_BYTES:
             continue
 
-        blob_sha = blob.hexsha
+        raw_bytes = file_path.read_bytes()
+        blob_sha = hashlib.sha1(raw_bytes, usedforsecurity=False).hexdigest()
         current_sha_map[rel_path] = blob_sha
 
         if cached_shas.get(rel_path) == blob_sha:
             skipped_files.append(rel_path)
         else:
             changed_files.append(rel_path)
+
+    if not current_sha_map:
+        raise HTTPException(
+            status_code=400,
+            detail="No supported source files (.py, .ts, .tsx, .js, .go, .rs, .java) found in repository.",
+        )
 
     if skipped_files:
         DELTA_SKIPPED_FILES_TOTAL.inc(len(skipped_files))
@@ -70,13 +66,6 @@ def compute_delta_files(
 def extract_function_temporal_blame(
     repo_dir: Path, rel_file_path: str, start_line: int, end_line: int
 ) -> tuple[list[GitBlameCommitDTO], str, str | None, bool]:
-    """
-    Runs line-bounded Git history (`git log -L start,end:file -n 3 --no-patch`)
-    to extract the exact 3 commits that modified this function.
-    Also computes:
-    - `bus_factor_warning`: Warn if 100% of commits on this function belong to 1 author.
-    - `is_hotspot`: True if function has >= 3 recent commits in the shallow window.
-    """
     commits: list[GitBlameCommitDTO] = []
     authors: set[str] = set()
 
@@ -84,10 +73,7 @@ def extract_function_temporal_blame(
         git_repo = Repo(str(repo_dir))
         raw_log = git_repo.git.log(
             f"-L{max(1, start_line)},{max(start_line, end_line)}:{rel_file_path}",
-            "-n",
-            "3",
-            "--no-patch",
-            "--pretty=format:%h|%an|%aI|%s",
+            "-n", "3", "--no-patch", "--pretty=format:%h|%an|%aI|%s",
         )
         for line in raw_log.splitlines():
             if "|" not in line:
@@ -105,20 +91,26 @@ def extract_function_temporal_blame(
                     )
                 )
     except Exception:
-        # Fallback to file-level log if -L line range is brand new
         try:
             git_repo = Repo(str(repo_dir))
-            for c in list(git_repo.iter_commits(paths=rel_file_path, max_count=3)):
-                author_name = c.author.name or "unknown"
-                authors.add(author_name)
-                commits.append(
-                    GitBlameCommitDTO(
-                        commit_sha=c.hexsha[:7],
-                        author=author_name,
-                        date_iso=c.committed_datetime.isoformat(),
-                        summary=(c.summary or "")[:160],
+            raw_file_log = git_repo.git.log(
+                "-n", "3", "--pretty=format:%h|%an|%aI|%s", "--", rel_file_path
+            )
+            for line in raw_file_log.splitlines():
+                if "|" not in line:
+                    continue
+                parts = line.split("|", 3)
+                if len(parts) == 4:
+                    sha, author, date_iso, summary = parts
+                    authors.add(author.strip())
+                    commits.append(
+                        GitBlameCommitDTO(
+                            commit_sha=sha.strip(),
+                            author=author.strip(),
+                            date_iso=date_iso.strip(),
+                            summary=summary.strip()[:160],
+                        )
                     )
-                )
         except Exception:
             pass
 

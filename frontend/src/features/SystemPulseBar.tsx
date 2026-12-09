@@ -3,14 +3,41 @@
 import { useEffect, useState } from "react";
 import { Badge, MaterialIcon } from "@/core/ui";
 import { useSyncBus, type NimModel } from "@/core/syncBus";
+import { fetchSystemPulse } from "@/core/api";
 
 export function SystemPulseBar() {
   const model = useSyncBus((state) => state.selectedModel);
   const setModel = useSyncBus((state) => state.setSelectedModel);
   const [online, setOnline] = useState(true);
+  const [status, setStatus] = useState("Checking service status…");
+  const [serviceAvailable, setServiceAvailable] = useState(false);
 
   useEffect(() => {
     setOnline(navigator.onLine);
+    let activeController: AbortController | null = null;
+    const refreshPulse = () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      fetchSystemPulse(controller.signal)
+        .then((pulse) => {
+          if (controller.signal.aborted) return;
+          setServiceAvailable(pulse.status === "OPERATIONAL");
+          setStatus(
+            pulse.status === "OPERATIONAL"
+              ? `Backend operational · ${pulse.co_located_region}`
+              : `Backend ${pulse.status.toLowerCase()}`,
+          );
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setServiceAvailable(false);
+            setStatus("Backend status unavailable");
+          }
+        });
+    };
+    refreshPulse();
+    const pulseInterval = window.setInterval(refreshPulse, 30_000);
     const handleOnline = () => setOnline(true);
     const handleOffline = () => setOnline(false);
     window.addEventListener("online", handleOnline);
@@ -18,8 +45,12 @@ export function SystemPulseBar() {
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      window.clearInterval(pulseInterval);
+      activeController?.abort();
     };
   }, []);
+  const operational = online && serviceAvailable;
+  const displayStatus = online ? status : "Browser offline";
   return (
     <div
       className="glass"
@@ -35,17 +66,17 @@ export function SystemPulseBar() {
     >
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         <span
-          aria-label="System operational"
-          title="System operational"
+          aria-label={displayStatus}
+          title={displayStatus}
           style={{
             width: 8,
             height: 8,
             borderRadius: 99,
-            background: online ? "#34d399" : "#f87171",
-            boxShadow: online ? "0 0 12px rgba(52,211,153,.65)" : "0 0 12px rgba(248,113,113,.65)",
+            background: operational ? "#34d399" : "#fbbf24",
+            boxShadow: operational ? "0 0 12px rgba(52,211,153,.65)" : "0 0 12px rgba(251,191,36,.45)",
           }}
         />
-        <span style={{ fontSize: 12, fontWeight: 600 }}>{online ? "Network available" : "Network offline"}</span>
+        <span style={{ fontSize: 12, fontWeight: 600 }}>{operational ? "Backend operational" : displayStatus}</span>
         <Badge><MaterialIcon name="bolt" /> Live</Badge>
       </div>
       <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>

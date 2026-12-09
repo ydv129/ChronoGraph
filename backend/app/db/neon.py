@@ -3,27 +3,38 @@ from datetime import datetime
 from typing import AsyncGenerator
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.pool import NullPool
 from app.core.config import settings
 
 
 def _normalize_asyncpg_url(raw_url: str) -> str:
-    url = raw_url.strip()
-    if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql+asyncpg://", 1)
-    elif url.startswith("postgresql://"):
-        url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    url = url.replace("sslmode=require", "ssl=require")
-    url = url.replace("&channel_binding=require", "").replace("?channel_binding=require&", "?")
-    return url
+    url = make_url(raw_url.strip())
+    query = dict(url.query)
+    if query.pop("sslmode", None) == "require" and "ssl" not in query:
+        query["ssl"] = "require"
+    query.pop("channel_binding", None)
+    query["prepared_statement_cache_size"] = "0"
+    return url.set(
+        drivername="postgresql+asyncpg", query=query
+    ).render_as_string(hide_password=False)
 
 
+def _new_prepared_statement_name() -> str:
+    return f"__chronograph_{uuid.uuid4().hex}__"
+
+
+# Neon's transaction pooler can reuse server connections across client
+# connections, so prepared statement names must not collide across clients.
 engine = create_async_engine(
     _normalize_asyncpg_url(settings.DATABASE_URL),
-    pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=10,
+    poolclass=NullPool,
+    connect_args={
+        "statement_cache_size": 0,
+        "prepared_statement_name_func": _new_prepared_statement_name,
+    },
     echo=False,
 )
 
@@ -42,7 +53,7 @@ class Repository(Base):
     __tablename__ = "repositories"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     repo_url: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    latest_commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    latest_commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="INDEXING")
     parse_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     dead_code_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -68,7 +79,7 @@ class FileRegistry(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     repo_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
-    git_blob_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    git_blob_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     raw_content: Mapped[str] = mapped_column(Text, nullable=False)
 
 

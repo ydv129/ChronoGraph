@@ -5,6 +5,15 @@ const GITHUB_REPOSITORY_URL =
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const BLOCKED_SCHEMES = /^(?:javascript|data|file):/i;
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
+const NIM_MODEL_IDS: Record<string, string> = {
+  "Gemma 4": "google/gemma-4-31b-it",
+  "Kimi K3.1": "moonshotai/kimi-k3.1-pro",
+  "Nemotron 3.5": "nvidia/nemotron-3.5-lightning-30b-a3b",
+};
+
+function modelId(label: string): string | undefined {
+  return NIM_MODEL_IDS[label];
+}
 
 export class ApiError extends Error {
   constructor(
@@ -54,12 +63,18 @@ function stripMarkup(value: string): string {
 export function sanitizeChatInput(value: string): string {
   const result = stripMarkup(value);
   if (!result) throw new Error("Enter a question before sending.");
+  if (result.length > 1500) {
+    throw new Error("Questions must be 1,500 characters or fewer.");
+  }
   return result;
 }
 
 export function sanitizeBlastInput(value: string): string {
   const result = stripMarkup(value);
   if (!result) throw new Error("Describe the proposed change first.");
+  if (result.length > 8000) {
+    throw new Error("Change descriptions must be 8,000 characters or fewer.");
+  }
   return result;
 }
 
@@ -77,7 +92,7 @@ const GraphNodeSchema = z
     bus_factor_warning: z.string().nullable().optional(),
     boundary_route: z.string().nullable().optional(),
   })
-  .strict();
+  .passthrough();
 
 const GraphEdgeSchema = z
   .object({
@@ -86,14 +101,14 @@ const GraphEdgeSchema = z
     target: z.string(),
     edge_type: z.enum(["DIRECT_CALL", "CROSS_BOUNDARY"]),
   })
-  .strict();
+  .passthrough();
 
 export const CallGraphSchema = z
   .object({
     nodes: z.array(GraphNodeSchema),
     edges: z.array(GraphEdgeSchema),
   })
-  .strict();
+  .passthrough();
 export type GraphNode = z.infer<typeof GraphNodeSchema>;
 export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
 export type CallGraph = z.infer<typeof CallGraphSchema>;
@@ -101,25 +116,54 @@ export type CallGraph = z.infer<typeof CallGraphSchema>;
 const ProgressSchema = z
   .object({
     step: z.string(),
-    pct: z.number().min(0).max(100),
+    percent: z.number().min(0).max(100).optional(),
+    pct: z.number().min(0).max(100).optional(),
     detail: z.string(),
     job_id: z.string().optional(),
     repo_id: z.string().optional(),
-    status: z.string().optional(),
   })
-  .passthrough();
+  .strict()
+  .refine((event) => event.pct !== undefined || event.percent !== undefined, {
+    message: "Progress event must include percent or pct.",
+  })
+  .transform((event) => ({ ...event, pct: event.pct ?? event.percent ?? 0 }));
 export type ProgressEvent = z.infer<typeof ProgressSchema>;
 
 const BlastRadiusSchema = z
   .object({
-    direct_1hop: z.array(GraphNodeSchema),
-    indirect_2hop: z.array(GraphNodeSchema),
-    test_nodes: z.array(GraphNodeSchema),
-    breaking_changes: z.array(z.string()),
+    target_node_id: z.string(),
+    direct_1hop_callers: z.array(z.string()),
+    indirect_2hop_routes: z.array(z.string()),
+    covering_test_nodes: z.array(z.string()),
+    has_test_coverage: z.boolean(),
+    breaking_changes: z.array(
+      z
+        .object({
+          caller_file: z.string(),
+          caller_function: z.string(),
+          line: z.number().int(),
+          severity: z.enum(["CRITICAL", "WARNING"]),
+          reason: z.string(),
+          suggested_fix: z.string(),
+        })
+        .strict(),
+    ),
     pr_markdown_report: z.string(),
+    model_used: z.string(),
   })
   .strict();
 export type BlastRadius = z.infer<typeof BlastRadiusSchema>;
+
+const SystemPulseSchema = z
+  .object({
+    status: z.enum(["OPERATIONAL", "DEGRADED", "OFFLINE"]),
+    execution_policy: z.string(),
+    active_nim_models: z.array(z.string()),
+    co_located_region: z.string(),
+  })
+  .strict();
+
+export type SystemPulse = z.infer<typeof SystemPulseSchema>;
 
 export interface IngestResult {
   jobId: string;
@@ -145,11 +189,25 @@ async function request(
     throw new ApiError("ChronoGraph API is unreachable.");
   }
   if (!response.ok) {
-    const body = await response.text();
-    throw new ApiError(
-      body.slice(0, 400) || `Request failed (${response.status}).`,
-      response.status,
-    );
+    let message = `Request failed (${response.status}).`;
+    if (response.status < 500) {
+      const body = await response.text();
+      try {
+        const parsed: unknown = JSON.parse(body);
+        const detail = z
+          .object({ detail: z.string() })
+          .passthrough()
+          .safeParse(parsed);
+        if (detail.success) message = detail.data.detail;
+      } catch {
+        if (body && !body.trimStart().startsWith("<")) {
+          message = body.slice(0, 250);
+        }
+      }
+    } else {
+      await response.body?.cancel();
+    }
+    throw new ApiError(message, response.status);
   }
   return response;
 }
@@ -178,9 +236,17 @@ async function readSse(
           .map((line) => line.slice(5).trim())
           .join("\n");
         if (!data || data === "[DONE]") continue;
-        const parsed: unknown = JSON.parse(data);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(data);
+        } catch {
+          throw new ApiError("The progress stream returned invalid JSON.");
+        }
         const event = ProgressSchema.safeParse(parsed);
-        if (event.success) onEvent(event.data);
+        if (!event.success) {
+          throw new ApiError("The progress stream returned an invalid event.");
+        }
+        onEvent(event.data);
       }
     }
   } finally {
@@ -235,6 +301,7 @@ export async function fetchCallGraph(
 export interface RepositoryFile {
   file_path: string;
   content: string;
+  git_blob_sha?: string;
   blame?: Array<{
     commit_sha: string;
     author: string;
@@ -267,9 +334,8 @@ export async function fetchRepositoryFile(
   filePath: string,
   signal?: AbortSignal,
 ): Promise<RepositoryFile> {
-  const query = new URLSearchParams({ path: filePath });
   const response = await request(
-    `/repos/${encodeURIComponent(repoId)}/files?${query.toString()}`,
+    `/repos/${encodeURIComponent(repoId)}/file-content?file_path=${encodeURIComponent(filePath)}`,
     { signal },
   );
   return RepositoryFileSchema.parse(await response.json());
@@ -279,6 +345,7 @@ export async function fetchBlastRadius(
   repoId: string,
   nodeId: string,
   description: string,
+  preferredModel: string,
   signal?: AbortSignal,
 ): Promise<BlastRadius> {
   const response = await request(
@@ -287,12 +354,20 @@ export async function fetchBlastRadius(
       method: "POST",
       body: JSON.stringify({
         node_id: nodeId,
-        change_description: sanitizeBlastInput(description),
+        modified_code: sanitizeBlastInput(description),
+        preferred_model: modelId(preferredModel),
       }),
       signal,
     },
   );
   return BlastRadiusSchema.parse(await response.json());
+}
+
+export async function fetchSystemPulse(
+  signal?: AbortSignal,
+): Promise<SystemPulse> {
+  const response = await request("/system/pulse", { signal });
+  return SystemPulseSchema.parse(await response.json());
 }
 
 export async function streamChat(
@@ -306,13 +381,16 @@ export async function streamChat(
   },
 ): Promise<void> {
   const response = await request(
-    `/repos/${encodeURIComponent(repoId)}/chat/stream`,
+    `/repos/${encodeURIComponent(repoId)}/chat`,
     {
       method: "POST",
       body: JSON.stringify({
-        message: sanitizeChatInput(message),
-        model: options.model,
-        selected_node_id: options.selectedNodeId,
+        query: sanitizeChatInput(
+          options.selectedNodeId
+            ? `Selected function: ${options.selectedNodeId}\n\n${message}`
+            : message,
+        ),
+        preferred_model: modelId(options.model),
       }),
       headers: { Accept: "text/event-stream" },
       signal: options.signal,
@@ -335,7 +413,19 @@ export async function streamChat(
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trim())
           .join("\n");
-        if (data && data !== "[DONE]") onToken(data);
+        if (data && data !== "[DONE]") {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(data);
+          } catch {
+            throw new ApiError("The chat stream returned invalid JSON.");
+          }
+          const event = z.object({ token: z.string() }).strict().safeParse(parsed);
+          if (!event.success) {
+            throw new ApiError("The chat stream returned an invalid token event.");
+          }
+          onToken(event.data.token);
+        }
       }
     }
   } finally {

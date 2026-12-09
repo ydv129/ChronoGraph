@@ -8,6 +8,7 @@ import { Button, MaterialIcon } from "@/core/ui";
 
 export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
   const selectedNodeId = useSyncBus((state) => state.selectedNodeId);
+  const selectedModel = useSyncBus((state) => state.selectedModel);
   const setBlastZones = useSyncBus((state) => state.setBlastZones);
   const [description, setDescription] = useState("");
   const [result, setResult] = useState<BlastRadius | null>(null);
@@ -22,21 +23,26 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
     }
     setError("");
     setLoading(true);
-    setBlastZones({});
+    setBlastZones(null, {});
     try {
-      const impact = await fetchBlastRadius(repositoryId, selectedNodeId, description);
+      const impact = await fetchBlastRadius(
+        repositoryId,
+        selectedNodeId,
+        description,
+        selectedModel,
+      );
       setResult(impact);
       const zones: Record<string, BlastZone> = {};
-      impact.direct_1hop.forEach((node) => {
-        zones[node.id] = "direct";
+      impact.direct_1hop_callers.forEach((nodeId) => {
+        zones[nodeId] = "direct";
       });
-      impact.indirect_2hop.forEach((node) => {
-        zones[node.id] = "indirect";
+      impact.indirect_2hop_routes.forEach((nodeId) => {
+        zones[nodeId] = "indirect";
       });
-      impact.test_nodes.forEach((node) => {
-        zones[node.id] = "test";
+      impact.covering_test_nodes.forEach((nodeId) => {
+        zones[nodeId] = "test";
       });
-      setBlastZones(zones);
+      setBlastZones(selectedNodeId, zones);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Blast-radius analysis failed.");
     } finally {
@@ -64,8 +70,8 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
           className="field"
           value={description}
           onChange={(event) => setDescription(event.target.value)}
-          placeholder="Describe the proposed change…"
-          aria-label="Describe proposed change"
+          placeholder="Paste the proposed modified function…"
+          aria-label="Proposed modified function code"
           rows={3}
           maxLength={2000}
           style={{ resize: "vertical", fontSize: 12 }}
@@ -86,9 +92,9 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
           <>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 7, marginBottom: 16 }}>
               {[
-                { label: "1-hop", count: result.direct_1hop.length, color: "#f87171" },
-                { label: "2-hop", count: result.indirect_2hop.length, color: "#fb923c" },
-                { label: "Tests", count: result.test_nodes.length, color: "#34d399" },
+                { label: "1-hop", count: result.direct_1hop_callers.length, color: "#f87171" },
+                { label: "2-hop", count: result.indirect_2hop_routes.length, color: "#fb923c" },
+                { label: "Tests", count: result.covering_test_nodes.length, color: "#34d399" },
               ].map((zone) => (
                 <div key={zone.label} className="panel" style={{ padding: 10, textAlign: "center" }}>
                   <div className="mono" style={{ fontSize: 19, color: zone.color }}>{zone.count}</div>
@@ -100,7 +106,7 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
             <AnimatePresence initial={false}>
               {result.breaking_changes.map((change, index) => (
                 <motion.article
-                  key={`${change}-${index}`}
+                  key={`${change.caller_file}:${change.line}:${index}`}
                   initial={{ opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: index * 0.06 }}
@@ -109,7 +115,12 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
                 >
                   <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
                     <MaterialIcon name="warning" />
-                    <span style={{ fontSize: 12, lineHeight: 1.55 }}>{change}</span>
+                    <span style={{ fontSize: 12, lineHeight: 1.55 }}>
+                      <strong>{change.caller_function}</strong>
+                      <span className="mono muted"> · {change.caller_file}:{change.line} · {change.severity}</span>
+                      <span style={{ display: "block", marginTop: 5 }}>{change.reason}</span>
+                      <span className="muted" style={{ display: "block", marginTop: 4 }}>Suggested fix: {change.suggested_fix}</span>
+                    </span>
                   </div>
                 </motion.article>
               ))}
@@ -122,9 +133,9 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
             </Button>
             <details style={{ marginTop: 12 }}>
               <summary className="muted" style={{ cursor: "pointer", fontSize: 11 }}>Affected nodes</summary>
-              {[...result.direct_1hop, ...result.indirect_2hop, ...result.test_nodes].map((node) => (
-                <div key={node.id} className="mono muted" style={{ padding: "6px 0", borderBottom: "1px solid #1e293b", fontSize: 10 }}>
-                  {node.label} · {node.file_path}:{node.start_line}
+              {[...result.direct_1hop_callers, ...result.indirect_2hop_routes, ...result.covering_test_nodes].map((nodeId) => (
+                <div key={nodeId} className="mono muted" style={{ padding: "6px 0", borderBottom: "1px solid #1e293b", fontSize: 10 }}>
+                  {nodeId}
                 </div>
               ))}
             </details>

@@ -2,239 +2,479 @@
 
 import {
   Background,
-  BackgroundVariant,
   Controls,
+  Handle,
   MiniMap,
+  Position,
   ReactFlow,
-  ReactFlowProvider,
+  useEdgesState,
+  useNodesState,
   type Edge,
   type Node,
   type NodeProps,
-  Handle,
-  Position,
-  useReactFlow,
-  useEdgesState,
-  useNodesState,
 } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { fetchCallGraph, type CallGraph, type GraphNode } from "@/core/api";
-import { useSyncBus, type BlastZone } from "@/core/syncBus";
-import { Badge, Button, Card, MaterialIcon } from "@/core/ui";
+import "@xyflow/react/dist/style.css";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  fetchCallGraph,
+  type GraphEdge,
+  type GraphNode,
+} from "@/core/api";
+import {
+  useSyncBus,
+  type GraphFilterMode,
+} from "@/core/syncBus";
+import { MaterialIcon } from "@/core/ui";
 
-type AstFlowNode = Node<GraphNode & { blastZone?: BlastZone }, "ast">;
+type AstFlowNode = Node<GraphNode, "astFunction">;
 
-function AstNode({ data, selected }: NodeProps<AstFlowNode>) {
-  const borderColor = data.blastZone
-    ? {
-        direct: "#ef4444",
-        indirect: "#f97316",
-        test: "#22c55e",
-      }[data.blastZone]
-    : data.is_dead_code
-      ? "#f97316"
-    : data.is_hotspot
+interface WorkerLayoutResponse {
+  requestId: number;
+  positions?: Array<{ id: string; x: number; y: number }>;
+  error?: string;
+}
+
+function AstFunctionNode({ data, selected }: NodeProps<AstFlowNode>) {
+  const selectedNodeId = useSyncBus((state) => state.selectedNodeId);
+  const blastTargetId = useSyncBus((state) => state.blastTargetId);
+  const blastZone = useSyncBus((state) => state.blastZones[data.id]);
+  const isTarget =
+    selectedNodeId === data.id || blastTargetId === data.id;
+  const borderColor = isTarget
+    ? "#22d3ee"
+    : blastZone === "direct"
       ? "#ef4444"
-      : data.in_cycle
-        ? "#eab308"
-        : selected
-          ? "#22d3ee"
-          : "#334155";
+      : blastZone === "indirect"
+        ? "#f97316"
+        : blastZone === "test"
+          ? "#22c55e"
+          : data.is_hotspot
+            ? "#ef4444"
+            : data.is_dead_code
+              ? "#f97316"
+              : data.in_cycle
+                ? "#eab308"
+                : "#334155";
+
   return (
     <div
       style={{
-        width: 190,
-        minHeight: 66,
+        width: 200,
+        minHeight: 75,
         padding: "10px 12px",
-        borderRadius: 10,
         border: `1px solid ${borderColor}`,
-        background: "rgba(15,23,42,.96)",
-        boxShadow: selected ? "0 0 0 2px rgba(34,211,238,.14)" : "0 8px 28px rgba(0,0,0,.22)",
+        borderRadius: 9,
+        background: "rgba(2,6,23,.96)",
+        color: "#e2e8f0",
+        font: "12px 'JetBrains Mono', monospace",
+        boxShadow:
+          selected || isTarget
+            ? "0 0 0 2px rgba(34,211,238,.18)"
+            : undefined,
       }}
     >
-      <Handle type="target" position={Position.Left} style={{ background: "#64748b" }} />
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-        <strong style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {data.label}
-        </strong>
-        <span style={{ display: "flex", gap: 4 }}>
-          {data.is_hotspot && <span title="Hotspot">🔥</span>}
-          {data.is_dead_code && <span title="Dead code">💀</span>}
-          {data.in_cycle && <span title="Cycle">🔄</span>}
+      <Handle
+        type="target"
+        position={Position.Top}
+        style={{ background: "#64748b", width: 7, height: 7 }}
+      />
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          marginBottom: 5,
+        }}
+      >
+        <span
+          title={data.file_path}
+          style={{
+            color: "#94a3b8",
+            fontSize: 10,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            maxWidth: 140,
+          }}
+        >
+          {data.file_path}
+        </span>
+        <span style={{ display: "flex", gap: 3 }}>
+          {data.is_hotspot && <span title="High-churn hotspot">🔥</span>}
+          {data.is_dead_code && <span title="Dead code (in-degree=0)">💀</span>}
+          {data.in_cycle && <span title="Circular dependency">🔄</span>}
         </span>
       </div>
-      <div className="mono muted" style={{ marginTop: 6, fontSize: 9, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-        {data.file_path}:{data.start_line}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 5,
+          color: "#f1f5f9",
+          fontWeight: 600,
+        }}
+      >
+        <MaterialIcon name="code" className="muted" />
+        <span
+          title={data.label}
+          style={{
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {data.label}
+        </span>
       </div>
-      <Handle type="source" position={Position.Right} style={{ background: "#64748b" }} />
+      {data.boundary_route && (
+        <div
+          style={{
+            marginTop: 6,
+            paddingTop: 4,
+            borderTop: "1px solid rgba(51,65,85,.8)",
+            color: "#67e8f9",
+            fontSize: 10,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {data.boundary_route}
+        </div>
+      )}
+      <Handle
+        type="source"
+        position={Position.Bottom}
+        style={{ background: "#06b6d4", width: 7, height: 7 }}
+      />
     </div>
   );
 }
 
-const nodeTypes = { ast: AstNode };
+const nodeTypes = { astFunction: AstFunctionNode };
+const FILTERS: Array<{ value: GraphFilterMode; label: string }> = [
+  { value: "ALL", label: "All" },
+  { value: "HOTSPOTS", label: "🔥 Hotspots" },
+  { value: "DEAD_CODE", label: "💀 Dead" },
+  { value: "CYCLES", label: "🔄 Cycles" },
+  { value: "BOUNDARY", label: "🔗 Routes" },
+];
 
-function GraphCanvas({ repositoryId }: { repositoryId: string }) {
+export function CallGraphPane({
+  repositoryId,
+  rawNodes: initialNodes,
+  rawEdges: initialEdges,
+}: {
+  repositoryId: string;
+  rawNodes?: GraphNode[];
+  rawEdges?: GraphEdge[];
+}) {
   const [nodes, setNodes, onNodesChange] = useNodesState<AstFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
-  const [graph, setGraph] = useState<CallGraph | null>(null);
+  const [graphNodes, setGraphNodes] = useState<GraphNode[]>(
+    initialNodes ?? [],
+  );
+  const [graphEdges, setGraphEdges] = useState<GraphEdge[]>(
+    initialEdges ?? [],
+  );
+  const [loading, setLoading] = useState(!initialNodes);
+  const [layouting, setLayouting] = useState(false);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const workerRef = useRef<Worker | null>(null);
   const requestId = useRef(0);
-  const selectNode = useSyncBus((state) => state.selectNode);
-  const blastZones = useSyncBus((state) => state.blastZones);
+  const selectGraphNode = useSyncBus((state) => state.selectGraphNode);
+  const filterMode = useSyncBus((state) => state.filterMode);
+  const setFilterMode = useSyncBus((state) => state.setFilterMode);
 
   useEffect(() => {
+    if (initialNodes) {
+      setGraphNodes(initialNodes);
+      setGraphEdges(initialEdges ?? []);
+      setLoading(false);
+      setError("");
+      return;
+    }
+
     const controller = new AbortController();
     setLoading(true);
+    setError("");
+    setGraphNodes([]);
+    setGraphEdges([]);
     fetchCallGraph(repositoryId, controller.signal)
-      .then(setGraph)
+      .then((graph) => {
+        setGraphNodes(graph.nodes);
+        setGraphEdges(graph.edges);
+      })
       .catch((caught: unknown) => {
         if (!controller.signal.aborted) {
-          setError(caught instanceof Error ? caught.message : "Could not load graph.");
+          setError(
+            caught instanceof Error
+              ? caught.message
+              : "Call graph request failed.",
+          );
         }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [repositoryId]);
+  }, [initialEdges, initialNodes, repositoryId]);
+
+  const filteredNodes = useMemo(() => {
+    if (filterMode === "HOTSPOTS") {
+      return graphNodes.filter((node) => node.is_hotspot);
+    }
+    if (filterMode === "DEAD_CODE") {
+      return graphNodes.filter((node) => node.is_dead_code);
+    }
+    if (filterMode === "CYCLES") {
+      return graphNodes.filter((node) => node.in_cycle);
+    }
+    if (filterMode === "BOUNDARY") {
+      return graphNodes.filter((node) => Boolean(node.boundary_route));
+    }
+    return graphNodes;
+  }, [filterMode, graphNodes]);
+
+  const filteredEdges = useMemo(() => {
+    const nodeIds = new Set(filteredNodes.map((node) => node.id));
+    return graphEdges.filter(
+      (edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target),
+    );
+  }, [filteredNodes, graphEdges]);
 
   useEffect(() => {
-    if (!graph) return;
+    if (!filteredNodes.length) {
+      setNodes([]);
+      setEdges([]);
+      setLayouting(false);
+      return;
+    }
+
+    const currentRequestId = ++requestId.current;
     const worker = new Worker(new URL("./elk.worker.ts", import.meta.url), {
       type: "module",
     });
-    workerRef.current = worker;
-    const currentRequest = ++requestId.current;
-    worker.onmessage = (
-      event: MessageEvent<{
-        requestId: number;
-        positions: Array<{ id: string; x: number; y: number }>;
-      }>,
-    ) => {
-      if (event.data.requestId !== requestId.current) return;
-      const positionMap = new Map(
-        event.data.positions.map((position) => [position.id, position]),
+    setLayouting(true);
+    setError("");
+
+    worker.onmessage = ({ data }: MessageEvent<WorkerLayoutResponse>) => {
+      if (data.requestId !== requestId.current) return;
+      if (data.error || !data.positions) {
+        setError(data.error ?? "Graph layout returned no positions.");
+        setLayouting(false);
+        worker.terminate();
+        return;
+      }
+
+      const positions = new Map(
+        data.positions.map((position) => [position.id, position]),
       );
+      const positionedNodes = filteredNodes.flatMap((node) => {
+        const position = positions.get(node.id);
+        return position ? [{ node, position }] : [];
+      });
+      if (positionedNodes.length !== filteredNodes.length) {
+        setError(
+          `Graph layout omitted ${filteredNodes.length - positionedNodes.length} node position(s).`,
+        );
+        setLayouting(false);
+        worker.terminate();
+        return;
+      }
+      const invalidPosition = positionedNodes.find(
+        ({ position }) =>
+          !Number.isFinite(position.x) || !Number.isFinite(position.y),
+      );
+      if (invalidPosition) {
+        setError("Graph layout returned an invalid node position.");
+        setLayouting(false);
+        worker.terminate();
+        return;
+      }
       setNodes(
-        graph.nodes.map((node) => ({
+        positionedNodes.map(({ node, position }) => ({
           id: node.id,
-          type: "ast",
-          position: positionMap.get(node.id) ?? { x: 0, y: 0 },
+          type: "astFunction",
+          position,
           data: node,
         })),
       );
       setEdges(
-        graph.edges.map((edge) => ({
+        filteredEdges.map((edge) => ({
           id: edge.id,
           source: edge.source,
           target: edge.target,
-          label: edge.edge_type === "CROSS_BOUNDARY" ? "boundary" : undefined,
           animated: edge.edge_type === "CROSS_BOUNDARY",
           style: {
-            stroke: edge.edge_type === "CROSS_BOUNDARY" ? "#a78bfa" : "#475569",
-            strokeWidth: 1.4,
+            stroke: edge.edge_type === "CROSS_BOUNDARY" ? "#06B6D4" : "#475569",
+            strokeWidth: edge.edge_type === "CROSS_BOUNDARY" ? 2 : 1.5,
+            strokeDasharray:
+              edge.edge_type === "CROSS_BOUNDARY" ? "5 5" : undefined,
           },
         })),
       );
+      setLayouting(false);
+      worker.terminate();
     };
     worker.onerror = (event) => {
+      if (currentRequestId !== requestId.current) return;
       setError(`Graph layout worker failed: ${event.message}`);
+      setLayouting(false);
+      worker.terminate();
     };
     worker.postMessage({
-      requestId: currentRequest,
-      nodes: graph.nodes.map((node) => ({ id: node.id, label: node.label })),
-      edges: graph.edges.map((edge) => ({
+      requestId: currentRequestId,
+      nodes: filteredNodes.map((node) => ({
+        id: node.id,
+        label: node.label,
+        width: 200,
+        height: 75,
+      })),
+      edges: filteredEdges.map((edge) => ({
         id: edge.id,
         source: edge.source,
         target: edge.target,
       })),
     });
-    return () => {
-      worker.terminate();
-      workerRef.current = null;
-    };
-  }, [graph, setEdges, setNodes]);
 
-  useEffect(() => {
-    setNodes((current) =>
-      current.map((node) => ({
-        ...node,
-        data: { ...node.data, blastZone: blastZones[node.id] },
-      })),
-    );
-  }, [blastZones, setNodes]);
-
-  const onNodeClick = useCallback(
-    (_: MouseEvent, node: AstFlowNode) => {
-      selectNode(node.id, node.data.file_path);
-    },
-    [selectNode],
-  );
-  const memoizedNodeTypes = useMemo(() => nodeTypes, []);
+    return () => worker.terminate();
+  }, [filteredEdges, filteredNodes, setEdges, setNodes]);
 
   return (
-    <Card className="panel" style={{ height: "100%" }}>
-      <header style={{ height: 48, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 12px", borderBottom: "1px solid rgba(51,65,85,.62)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, fontWeight: 600 }}>
-          <MaterialIcon name="account_tree" />
-          Call graph
-          {graph && <Badge>{graph.nodes.length} nodes</Badge>}
-        </div>
-        <Button
-          variant="quiet"
-          title="Fit graph to view"
-          onClick={() => window.dispatchEvent(new Event("chronograph-fit-view"))}
-        >
-          <MaterialIcon name="fit_screen" />
-        </Button>
-      </header>
-      <div style={{ height: "calc(100% - 48px)", minHeight: 300, position: "relative" }}>
-        {loading && <div className="muted" style={{ padding: 18, fontSize: 12 }}>Loading call graph…</div>}
-        {error && <div role="alert" style={{ padding: 16, color: "#fda4af", fontSize: 12 }}>{error}</div>}
-        {!loading && !error && nodes.length === 0 && (
-          <div className="muted" style={{ padding: 18, fontSize: 12 }}>No graph nodes found for this repository.</div>
-        )}
-        {nodes.length > 0 && (
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={memoizedNodeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onNodeClick={onNodeClick}
-            fitView
-            minZoom={0.08}
-            maxZoom={1.5}
-            proOptions={{ hideAttribution: true }}
+    <div
+      style={{
+        position: "relative",
+        width: "100%",
+        height: "100%",
+        background: "#020617",
+      }}
+    >
+      <div
+        style={{
+          position: "absolute",
+          top: 12,
+          left: 12,
+          zIndex: 10,
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          padding: 5,
+          background: "rgba(15,23,42,.92)",
+          backdropFilter: "blur(10px)",
+          border: "1px solid #1e293b",
+          borderRadius: 9,
+        }}
+      >
+        {FILTERS.map((filter) => (
+          <button
+            key={filter.value}
+            type="button"
+            onClick={() => setFilterMode(filter.value)}
+            style={filterButtonStyle(filterMode === filter.value)}
           >
-            <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#334155" />
-            <Controls />
-            <MiniMap nodeColor={(node) => (node.data as GraphNode).is_hotspot ? "#ef4444" : "#0891b2"} />
-            <FitViewListener />
-          </ReactFlow>
-        )}
+            {filter.label}
+            {filter.value === "ALL" && (
+              <span style={{ opacity: 0.7 }}>({graphNodes.length})</span>
+            )}
+          </button>
+        ))}
       </div>
-    </Card>
+
+      {(layouting || loading) && (
+        <div
+          style={{
+            position: "absolute",
+            top: 12,
+            right: 12,
+            zIndex: 10,
+            padding: "6px 10px",
+            fontSize: 11,
+            background: "rgba(15,23,42,.92)",
+            border: "1px solid #334155",
+            color: "#67e8f9",
+            borderRadius: 7,
+          }}
+        >
+          {loading ? "Loading graph…" : "Computing layout…"}
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 5,
+            display: "grid",
+            placeItems: "center",
+            background: "rgba(2,6,23,.94)",
+            padding: 24,
+            textAlign: "center",
+            fontSize: 13,
+            color: "#fda4af",
+          }}
+        >
+          {error}
+        </div>
+      )}
+      {!loading && !error && graphNodes.length === 0 && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "grid",
+            placeItems: "center",
+            color: "#64748b",
+            fontSize: 13,
+          }}
+        >
+          No call graph is available yet.
+        </div>
+      )}
+      {!error && nodes.length > 0 && (
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onNodeClick={(_, node) =>
+            selectGraphNode(node.data as GraphNode)
+          }
+          fitView
+          minZoom={0.2}
+          maxZoom={2}
+        >
+          <Background color="#1e293b" gap={16} size={1} />
+          <Controls />
+          <MiniMap
+            nodeColor={(node) => {
+              const data = node.data as GraphNode;
+              if (data.is_hotspot) return "#f59e0b";
+              if (data.is_dead_code) return "#64748b";
+              if (data.in_cycle) return "#a855f7";
+              return "#06b6d4";
+            }}
+          />
+        </ReactFlow>
+      )}
+    </div>
   );
 }
 
-function FitViewListener() {
-  const { fitView } = useReactFlow();
-  const fit = useCallback(() => {
-    void fitView({ padding: 0.15, duration: 250 });
-  }, [fitView]);
-  useEffect(() => {
-    window.addEventListener("chronograph-fit-view", fit);
-    return () => window.removeEventListener("chronograph-fit-view", fit);
-  }, [fit]);
-  return null;
-}
-
-export function CallGraphPane({ repositoryId }: { repositoryId: string }) {
-  return (
-    <ReactFlowProvider>
-      <GraphCanvas repositoryId={repositoryId} />
-    </ReactFlowProvider>
-  );
+function filterButtonStyle(active: boolean): React.CSSProperties {
+  return {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 5,
+    border: 0,
+    borderRadius: 6,
+    padding: "6px 8px",
+    color: active ? "#020617" : "#cbd5e1",
+    background: active ? "#22d3ee" : "transparent",
+    font: "11px 'JetBrains Mono', monospace",
+    whiteSpace: "nowrap",
+  };
 }

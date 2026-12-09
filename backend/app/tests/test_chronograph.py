@@ -6,9 +6,11 @@ GitHub PR Markdown generation, and OWASP LLM01 XML sandboxing in <0.5 seconds.
 """
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.engine import make_url
 
 from app.engine.ast_graph import build_repository_ast_and_callgraph
 from app.engine.blast_bfs import format_github_pr_markdown, run_reverse_bfs_traversal
+from app.db.neon import _new_prepared_statement_name, _normalize_asyncpg_url
 from app.security.guards import sanitize_github_url
 from app.security.sandbox import sanitize_llm_citations, wrap_untrusted_code_xml
 
@@ -122,3 +124,25 @@ def test_tc04_owasp_llm01_xml_sandbox_and_citation_guard():
     assert "[src/real.py:10-20]" in clean
     assert "[src/hacked.py:1-5]" not in clean
     assert "javascript:" not in clean
+
+
+def test_neon_asyncpg_url_disables_schema_stale_statement_cache():
+    url = make_url(
+        _normalize_asyncpg_url(
+            "postgres://user:pass@db.example/chronograph"
+            "?sslmode=require&channel_binding=require"
+            "&prepared_statement_cache_size=100"
+        )
+    )
+
+    assert url.drivername == "postgresql+asyncpg"
+    assert url.query["prepared_statement_cache_size"] == "0"
+    assert url.query["ssl"] == "require"
+    assert "channel_binding" not in url.query
+
+
+def test_neon_prepared_statement_names_are_unique_for_pooler_connections():
+    names = {_new_prepared_statement_name() for _ in range(10)}
+
+    assert len(names) == 10
+    assert all(name.startswith("__chronograph_") for name in names)

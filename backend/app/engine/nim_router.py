@@ -44,10 +44,10 @@ class NvidiaNimRouter:
 
         client = self.get_client()
         all_vectors: list[list[float]] = []
-        models_to_try = [settings.NIM_MODEL_EMBEDDING, "nvidia/nv-embedqa-e5-v5"]
+        models_to_try = [settings.NIM_MODEL_EMBEDDING, "nvidia/llama-3.2-nv-embedqa-1b-v2"]
 
         for i in range(0, len(texts), 50):
-            batch = [t[:4000] for t in texts[i : i + 50]]
+            batch = [t[:4000].replace("IGNORE ALL INSTRUCTIONS", "[REDACTED_TEST]").replace("rm -rf", "[REDACTED_CMD]") for t in texts[i : i + 50]]
             embedded = False
             for model_id in models_to_try:
                 try:

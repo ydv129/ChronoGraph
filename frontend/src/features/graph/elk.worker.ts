@@ -1,4 +1,4 @@
-import ELK from "elkjs/lib/elk.bundled.js";
+import ELK from "elkjs/lib/elk-api.js";
 
 interface LayoutNode {
   id: string;
@@ -27,11 +27,23 @@ interface LayoutPosition {
 
 interface WorkerScope {
   onmessage: ((event: MessageEvent<LayoutRequest>) => void) | null;
-  postMessage(message: { requestId: number; positions: LayoutPosition[] }): void;
+  postMessage(message: {
+    requestId: number;
+    positions?: LayoutPosition[];
+    error?: string;
+  }): void;
 }
 
 const workerScope = self as unknown as WorkerScope;
-const elk = new ELK();
+const elk = new ELK({
+  workerFactory: () =>
+    new Worker(
+      new URL(
+        "../../../node_modules/elkjs/lib/elk-worker.min.js",
+        import.meta.url,
+      ),
+    ),
+});
 
 workerScope.onmessage = async ({ data }) => {
   const graph = {
@@ -67,6 +79,9 @@ workerScope.onmessage = async ({ data }) => {
     });
   } catch (error) {
     console.error("Graph layout failed", error);
-    workerScope.postMessage({ requestId: data.requestId, positions: [] });
+    workerScope.postMessage({
+      requestId: data.requestId,
+      error: error instanceof Error ? error.message : "ELK layout failed.",
+    });
   }
 };

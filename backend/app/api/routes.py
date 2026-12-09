@@ -6,7 +6,7 @@ import json
 import uuid
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.pipeline import execute_ingestion_pipeline
@@ -42,8 +42,12 @@ async def ingest_repository(
     await verify_repo_size_limit(owner, repo_name)
 
     existing = (
-        await session.execute(select(Repository).where(Repository.repo_url == clean_url))
-    ).scalar_one_or_none()
+        await session.execute(
+            select(Repository.id, Repository.status).where(
+                Repository.repo_url == clean_url
+            )
+        )
+    ).one_or_none()
 
     if existing and existing.status == "READY":
         job_id = f"cached_{existing.id.hex[:8]}"
@@ -64,13 +68,23 @@ async def ingest_repository(
         )
 
     if not existing:
-        existing = Repository(repo_url=clean_url, latest_commit_sha="pending", status="INDEXING")
-        session.add(existing)
+        repo_id = (
+            await session.execute(
+                insert(Repository)
+                .values(
+                    repo_url=clean_url,
+                    latest_commit_sha="pending",
+                    status="INDEXING",
+                )
+                .returning(Repository.id)
+            )
+        ).scalar_one()
         await session.commit()
-        await session.refresh(existing)
+    else:
+        repo_id = existing.id
 
     job_id = f"job_{uuid.uuid4().hex[:10]}"
-    repo_id_str = str(existing.id)
+    repo_id_str = str(repo_id)
     await redis_manager.update_job_progress(
         job_id, "QUEUED", 5, "Initializing sandbox...", repo_id_str
     )
@@ -93,13 +107,20 @@ async def ingest_repository(
 
 
 @router.post("/repos/{repo_id}/sync-delta")
+@router.post("/repos/{repo_id}/sync")
 async def sync_repository_delta(
     repo_id: uuid.UUID,
     request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
     await enforce_ip_quota(request, action="delta_sync", max_per_hour=15)
-    repo = await session.get(Repository, repo_id)
+    repo = (
+        await session.execute(
+            select(Repository.id, Repository.repo_url).where(
+                Repository.id == repo_id
+            )
+        )
+    ).one_or_none()
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found.")
 
@@ -114,6 +135,7 @@ async def sync_repository_delta(
 
 
 @router.get("/repos/status/{job_id}")
+@router.get("/jobs/{job_id}/events")
 async def stream_ingestion_status(job_id: str) -> StreamingResponse:
     async def _event_generator():
         for _ in range(90):
@@ -136,7 +158,17 @@ async def get_repository_call_graph(
     if cached:
         return CallGraphResponse(**cached)
 
-    repo = await session.get(Repository, repo_id)
+    repo = (
+        await session.execute(
+            select(
+                Repository.id,
+                Repository.repo_url,
+                Repository.latest_commit_sha,
+                Repository.dead_code_count,
+                Repository.cycle_count,
+            ).where(Repository.id == repo_id)
+        )
+    ).one_or_none()
     cg = await session.get(CallGraph, repo_id)
     if not repo or not cg:
         raise HTTPException(status_code=404, detail="Call-Graph not found.")

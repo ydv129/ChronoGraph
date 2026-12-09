@@ -42,6 +42,7 @@ export function IngestionModal({
   async function begin() {
     setRunning(true);
     setError("");
+    setCurrent(-1);
     setPct(0);
     setDetail("Starting isolated repository analysis");
     const controller = new AbortController();
@@ -50,7 +51,7 @@ export function IngestionModal({
       const result = await ingestRepository(
         repositoryUrl,
         (event: ProgressEvent) => {
-          if (event.status === "FAILED") {
+          if (event.step === "FAILED") {
             throw new Error(event.detail || "Repository analysis failed.");
           }
           setCurrent(stepIndex(event.step));

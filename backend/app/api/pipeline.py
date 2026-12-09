@@ -10,7 +10,7 @@ Coordinates:
 """
 import time
 import uuid
-from sqlalchemy import delete, select
+from sqlalchemy import delete, update
 
 from app.core.config import logger
 from app.db.neon import AsyncSessionLocal, CallGraph, FileRegistry, Repository
@@ -101,13 +101,17 @@ async def execute_ingestion_pipeline(
         edges_json = [e.model_dump() for e in edges]
 
         async with AsyncSessionLocal() as session:
-            repo_row = await session.get(Repository, repo_uuid)
-            if repo_row:
-                repo_row.latest_commit_sha = head_sha
-                repo_row.status = "READY"
-                repo_row.parse_duration_ms = elapsed_ms
-                repo_row.dead_code_count = dead_count
-                repo_row.cycle_count = cycle_count
+            await session.execute(
+                update(Repository)
+                .where(Repository.id == repo_uuid)
+                .values(
+                    latest_commit_sha=head_sha,
+                    status="READY",
+                    parse_duration_ms=elapsed_ms,
+                    dead_code_count=dead_count,
+                    cycle_count=cycle_count,
+                )
+            )
 
             cg_row = await session.get(CallGraph, repo_uuid)
             if cg_row:
