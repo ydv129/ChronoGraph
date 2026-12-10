@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { sanitizeRepositoryUrl } from "@/core/api";
+import { sanitizeRepositoryUrl, toUserFacingError } from "@/core/api";
 import { Button, Input, MaterialIcon } from "@/core/ui";
 import { IngestionModal } from "@/features/IngestionModal";
 
@@ -28,7 +28,9 @@ export default function HomePage() {
       setSafeUrl(sanitizeRepositoryUrl(url));
       setModalOpen(true);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Invalid repository URL.");
+      setError(
+        toUserFacingError(caught, "Enter a valid public GitHub repository URL."),
+      );
     }
   }
 
@@ -41,7 +43,7 @@ export default function HomePage() {
           </span>
           ChronoGraph
         </Link>
-        <span className="badge"><span style={{ color: "#34d399" }}>●</span> Repository intelligence</span>
+        <span className="badge"><MaterialIcon name="verified_user" /> Public GitHub analysis</span>
       </nav>
       <section style={{ maxWidth: 850, margin: "clamp(72px,13vh,144px) auto 0", textAlign: "center" }}>
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.55 }}>

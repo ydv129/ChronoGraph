@@ -2,13 +2,13 @@
 
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { useSyncBus } from "@/core/syncBus";
+import { useSyncBus, type NimModel } from "@/core/syncBus";
 import { Button, MaterialIcon, ResizableThreePane, Tabs } from "@/core/ui";
 import { CodeEditorPane } from "@/features/editor/CodeEditorPane";
-import { CallGraphPane } from "@/features/graph/CallGraphPane";
+import { CallGraphPane, GraphFilterNav } from "@/features/graph/CallGraphPane";
 import { BlastSimTab } from "@/features/intelligence/BlastSimTab";
 import { TemporalChatTab } from "@/features/intelligence/TemporalChatTab";
-import { SystemPulseBar } from "@/features/SystemPulseBar";
+import { syncRepositoryDelta, toUserFacingError } from "@/core/api";
 
 export default function WorkspacePage() {
   const params = useParams<{ id: string }>();
@@ -16,6 +16,8 @@ export default function WorkspacePage() {
   const repoId = params.id;
   const rightPanel = useSyncBus((state) => state.rightPanel);
   const setRightPanel = useSyncBus((state) => state.setRightPanel);
+  const selectedModel = useSyncBus((state) => state.selectedModel);
+  const setSelectedModel = useSyncBus((state) => state.setSelectedModel);
   const resetWorkspace = useSyncBus((state) => state.resetWorkspace);
   const [syncMessage, setSyncMessage] = useState("");
 
@@ -26,21 +28,35 @@ export default function WorkspacePage() {
   async function syncRepository() {
     setSyncMessage("Checking repository delta…");
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_BASE_URL ?? ""}/api/v1/repos/${encodeURIComponent(repoId)}/sync`,
-        { method: "POST", headers: { Accept: "application/json" } },
-      );
-      if (!response.ok) throw new Error(`Delta sync failed (${response.status}).`);
+      await syncRepositoryDelta(repoId);
       setSyncMessage("Delta sync started.");
-    } catch (error) {
-      setSyncMessage(error instanceof Error ? error.message : "Delta sync failed.");
+    } catch (caught) {
+      setSyncMessage(
+        toUserFacingError(
+          caught,
+          "Couldn't start repository sync. Please try again.",
+        ),
+      );
     }
   }
 
   return (
     <main style={{ height: "100vh", minHeight: 600, display: "flex", flexDirection: "column", padding: 12, gap: 10 }}>
-      <header className="glass" style={{ height: 54, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "0 14px", borderRadius: 11 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+      <header
+        className="glass"
+        style={{
+          minHeight: 54,
+          flexShrink: 0,
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          padding: "6px 12px",
+          borderRadius: 11,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flex: "0 1 250px", minWidth: 170 }}>
           <button type="button" className="btn btn-quiet" onClick={() => router.push("/")} aria-label="Back to home">
             <MaterialIcon name="arrow_back" />
           </button>
@@ -52,8 +68,22 @@ export default function WorkspacePage() {
             <div className="mono muted" style={{ fontSize: 9 }}>{repoId}</div>
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <SystemPulseBar />
+        <GraphFilterNav />
+        <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11 }}>
+            <span className="muted">Model</span>
+            <select
+              aria-label="NVIDIA NIM model"
+              value={selectedModel}
+              onChange={(event) => setSelectedModel(event.target.value as NimModel)}
+              className="field"
+              style={{ width: 138, padding: "6px 8px", fontSize: 11 }}
+            >
+              {(["Gemma 4", "Kimi K3.1", "Nemotron 3.5"] as const).map((model) => (
+                <option key={model}>{model}</option>
+              ))}
+            </select>
+          </label>
           <Button variant="primary" onClick={syncRepository}>
             <MaterialIcon name="sync" /> Delta sync
           </Button>

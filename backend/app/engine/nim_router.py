@@ -4,10 +4,10 @@ Routes tasks across independent 40 RPM model pools with automatic failover:
 - Temporal Chat & PR Summaries -> `google/gemma-4-31b-it` (Fallback: `nemotron-3.5-lightning-30b-a3b`)
 - Blast-Radius Static Contract Checker -> `moonshotai/kimi-k3.1-pro` (Fallback: `nemotron-3-ultra-550b-a55b`)
 - Deep Architectural Reasoning -> `nvidia/nemotron-3-ultra-550b-a55b`
-- Vector Embeddings -> `nvidia/nemotron-3.5-embed-1b` (Deterministic fallback if key empty)
+- Vector Embeddings -> `nvidia/nemotron-3.5-embed-1b`
 - Cross-Encoder Reranking -> `nvidia/nemotron-3.5-rerank-8b`
 """
-import hashlib
+import asyncio
 import json
 from typing import Any, AsyncGenerator
 import httpx
@@ -23,24 +23,27 @@ class NvidiaNimRouter:
         self.client: AsyncOpenAI | None = None
 
     def get_client(self) -> AsyncOpenAI:
+        if not settings.NVIDIA_API_KEY:
+            raise RuntimeError("NVIDIA NIM is not configured.")
         if not self.client:
             self.client = AsyncOpenAI(
                 base_url=settings.NVIDIA_BASE_URL,
-                api_key=settings.NVIDIA_API_KEY or "nvapi-placeholder",
+                api_key=settings.NVIDIA_API_KEY,
                 timeout=25.0,
+                max_retries=0,
             )
         return self.client
 
     async def embed_texts(self, texts: list[str], input_type: str = "passage") -> list[list[float]]:
         """
         Generates 1024-dim dense vectors via NVIDIA NIM `nemotron-3.5-embed-1b`.
-        Batched at 50 chunks per call. Includes deterministic hash fallback for offline unit tests.
+        Batched at 50 chunks per call. Fails explicitly instead of creating synthetic vectors.
         """
         if not texts:
             return []
 
         if not settings.NVIDIA_API_KEY:
-            return [self._deterministic_fallback_vector(t) for t in texts]
+            raise RuntimeError("NVIDIA NIM embeddings are not configured.")
 
         client = self.get_client()
         all_vectors: list[list[float]] = []
@@ -57,6 +60,7 @@ class NvidiaNimRouter:
                         model=model_id,
                         encoding_format="float",
                         extra_body={"input_type": input_type, "truncate": "END"},
+                        timeout=15.0,
                     )
                     for item in resp.data:
                         vec = item.embedding
@@ -69,7 +73,7 @@ class NvidiaNimRouter:
                 except Exception as exc:
                     logger.warning(f"NIM Embed failover from {model_id}: {exc}")
             if not embedded:
-                all_vectors.extend([self._deterministic_fallback_vector(t) for t in batch])
+                raise RuntimeError("NVIDIA NIM could not generate repository embeddings.")
 
         return all_vectors
 
@@ -120,42 +124,57 @@ class NvidiaNimRouter:
         Auto-Failover Pool: `moonshotai/kimi-k3.1-pro` -> `nvidia/nemotron-3-ultra-550b-a55b` -> `nemotron-3.5-lightning`.
         """
         model_chain = [
-            m
-            for m in [
-                preferred_model,
-                settings.NIM_MODEL_GOOGLE_OPEN,
-                settings.NIM_MODEL_CODING_AGENT,
-                settings.NIM_MODEL_DEEP_REASONING,
-                settings.NIM_MODEL_FAST_FALLBACK,
-            ]
-            if m
+            *dict.fromkeys(
+                m
+                for m in [
+                    preferred_model,
+                    settings.NIM_MODEL_GOOGLE_OPEN,
+                    settings.NIM_MODEL_CODING_AGENT,
+                    settings.NIM_MODEL_DEEP_REASONING,
+                    settings.NIM_MODEL_FAST_FALLBACK,
+                ]
+                if m
+            )
         ]
 
         client = self.get_client()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 45
         for model_id in model_chain:
+            model_has_content = False
             try:
-                NIM_REQUESTS_TOTAL.labels(model=model_id, task="chat").inc()
-                stream = await client.chat.completions.create(
-                    model=model_id,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    temperature=0.1,
-                    max_tokens=2048,
-                    stream=True,
-                )
-                async for chunk in stream:
-                    delta = chunk.choices[0].delta.content if chunk.choices else None
-                    if delta:
-                        yield delta
-                return
+                async with asyncio.timeout_at(deadline):
+                    NIM_REQUESTS_TOTAL.labels(model=model_id, task="chat").inc()
+                    stream = await client.chat.completions.create(
+                        model=model_id,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        temperature=0.1,
+                        max_tokens=2048,
+                        stream=True,
+                    )
+                    async for chunk in stream:
+                        delta = chunk.choices[0].delta.content if chunk.choices else None
+                        if delta:
+                            model_has_content = True
+                            yield delta
+                if model_has_content:
+                    return
+                logger.warning("NIM Chat model %s returned an empty stream.", model_id)
             except Exception as exc:
                 NIM_REQUESTS_TOTAL.labels(model=model_id, task="failover").inc()
-                logger.warning(f"NIM Chat model {model_id} failed over: {exc}")
+                logger.warning(
+                    "NIM Chat model %s failed over (%s).", model_id, type(exc).__name__
+                )
+                if model_has_content:
+                    raise RuntimeError("NVIDIA NIM interrupted the response stream.") from exc
+                if loop.time() >= deadline:
+                    raise RuntimeError("NVIDIA NIM chat request timed out.") from exc
                 continue
 
-        yield "⚠️ NVIDIA NIM API key not configured or quota reached. Please verify `NVIDIA_API_KEY` in `.env`."
+        raise RuntimeError("All configured NVIDIA NIM chat models failed.")
 
     async def analyze_blast_contract_json(
         self,
@@ -205,13 +224,5 @@ class NvidiaNimRouter:
                 continue
 
         return [], "static-ast-heuristic"
-
-    @staticmethod
-    def _deterministic_fallback_vector(text: str) -> list[float]:
-        """Generates a normalized 1024-dim vector from SHA-256 chunks when running offline tests."""
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        vec = [((digest[i % 32] / 255.0) * 2.0 - 1.0) for i in range(DENSE_DIM)]
-        return vec
-
 
 nim_router = NvidiaNimRouter()

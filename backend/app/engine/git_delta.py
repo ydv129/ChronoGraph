@@ -116,7 +116,7 @@ def extract_function_temporal_blame(
 
     blame_summary_str = " | ".join(
         f"[{c.commit_sha} by {c.author} on {c.date_iso[:10]}]: {c.summary}" for c in commits
-    ) or "Initial commit"
+    ) or "Git history unavailable"
 
     bus_factor_warning = None
     if len(authors) == 1 and commits:

@@ -1,4 +1,5 @@
-import hashlib, re
+import hashlib
+import re
 from collections import Counter
 from typing import Any
 from pymilvus import AnnSearchRequest, DataType, MilvusClient, RRFRanker
@@ -13,7 +14,11 @@ class ZillizHybridStore:
 
     def connect(self) -> None:
         if not self.client and settings.ZILLIZ_URI and settings.ZILLIZ_TOKEN:
-            self.client = MilvusClient(uri=settings.ZILLIZ_URI, token=settings.ZILLIZ_TOKEN)
+            self.client = MilvusClient(
+                uri=settings.ZILLIZ_URI,
+                token=settings.ZILLIZ_TOKEN,
+                timeout=8.0,
+            )
             self.ensure_collection()
 
     def ensure_collection(self) -> None:
@@ -68,7 +73,8 @@ class ZillizHybridStore:
         s_req = AnnSearchRequest(data=[sparse_vec], anns_field="sparse_vector", param={"metric_type": "IP"}, limit=top_k, expr=expr)
         res = self.client.hybrid_search(
             collection_name=COLLECTION_NAME, reqs=[d_req, s_req], ranker=RRFRanker(k=60), limit=top_k,
-            output_fields=["file_path", "function_name", "start_line", "end_line", "code_snippet", "git_blame_summary"]
+            output_fields=["file_path", "function_name", "start_line", "end_line", "code_snippet", "git_blame_summary"],
+            timeout=8.0,
         )
         return [hit["entity"] for hit in res[0]] if res else []
 

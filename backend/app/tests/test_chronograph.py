@@ -4,12 +4,19 @@ Tests SSRF guards, Import-Scoped AST Call-Graph, Cross-Boundary FE<->BE route li
 Dead-Code (In-Degree == 0), Tarjan DFS Cycle Detection, Reverse-BFS Blast Radius,
 GitHub PR Markdown generation, and OWASP LLM01 XML sandboxing in <0.5 seconds.
 """
+import asyncio
+import uuid
+
 import pytest
 from fastapi import HTTPException
 from sqlalchemy.engine import make_url
 
+from app.api import routes
+from app.core.schemas import ChatQueryRequest
 from app.engine.ast_graph import build_repository_ast_and_callgraph
 from app.engine.blast_bfs import format_github_pr_markdown, run_reverse_bfs_traversal
+from app.engine import hybrid_rag
+from app.engine.nim_router import NvidiaNimRouter
 from app.db.neon import _new_prepared_statement_name, _normalize_asyncpg_url
 from app.security.guards import sanitize_github_url
 from app.security.sandbox import sanitize_llm_citations, wrap_untrusted_code_xml
@@ -77,6 +84,140 @@ def test_tc02_ast_callgraph_boundary_deadcode_and_cycles():
     assert node_by_id["backend/auth.py::helper_a"].in_cycle is True
     assert node_by_id["backend/auth.py::helper_b"].in_cycle is True
     assert cycle_count == 2
+
+
+def test_ast_graph_detects_recursive_self_loop_without_leaking_nested_calls():
+    files = {
+        "src/recursive.py": (
+            "def recursive(value):\n"
+            "    return recursive(value - 1) if value else 0\n\n"
+            "def outer():\n"
+            "    def nested():\n"
+            "        return helper()\n"
+            "    return 0\n\n"
+            "def helper():\n"
+            "    return 1\n"
+        )
+    }
+
+    nodes, edges, _, _, cycle_count = build_repository_ast_and_callgraph(
+        repo_id="test-repo", repo_dir=None, file_contents=files
+    )
+    node_by_id = {node.id: node for node in nodes}
+
+    assert node_by_id["src/recursive.py::recursive"].in_cycle is True
+    assert cycle_count == 1
+    assert any(
+        edge.source == "src/recursive.py::recursive"
+        and edge.target == "src/recursive.py::recursive"
+        for edge in edges
+    )
+    assert not any(
+        edge.source == "src/recursive.py::outer"
+        and edge.target == "src/recursive.py::helper"
+        for edge in edges
+    )
+    assert any(
+        edge.source == "src/recursive.py::nested"
+        and edge.target == "src/recursive.py::helper"
+        for edge in edges
+    )
+
+
+def test_chat_stream_reports_safe_error_when_rag_fails(monkeypatch):
+    class EmptySession:
+        async def execute(self, _statement):
+            return type("Result", (), {"all": lambda self: []})()
+
+    async def failing_rag(**_kwargs):
+        raise RuntimeError("provider details must not reach the client")
+        yield ""
+
+    async def allow_request(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(routes, "enforce_ip_quota", allow_request)
+    monkeypatch.setattr(routes, "stream_temporal_codebase_rag", failing_rag)
+
+    async def run_test():
+        response = await routes.temporal_codebase_chat(
+            uuid.uuid4(),
+            ChatQueryRequest(query="Explain this function"),
+            None,
+            EmptySession(),
+        )
+        chunks = [chunk async for chunk in response.body_iterator]
+        return "".join(
+            chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in chunks
+        )
+
+    body = asyncio.run(run_test())
+    assert "event: error" in body
+    assert "Chat could not complete" in body
+    assert "provider details must not reach the client" not in body
+
+
+def test_call_graph_response_recalculates_stale_self_cycle_flags():
+    payload = {
+        "nodes": [{"id": "src/recursive.py::walk", "in_cycle": False}],
+        "edges": [
+            {
+                "source": "src/recursive.py::walk",
+                "target": "src/recursive.py::walk",
+            }
+        ],
+        "cycle_count": 0,
+    }
+
+    refreshed = routes._apply_cycle_flags(payload)
+
+    assert refreshed["nodes"][0]["in_cycle"] is True
+    assert refreshed["cycle_count"] == 1
+
+
+def test_chat_lexical_fallback_selects_query_relevant_files():
+    chunks = routes._select_fallback_chunks(
+        "How does token validation work?",
+        [
+            ("src/readme.py", "def list_readme():\n    return 'welcome'"),
+            (
+                "src/auth.py",
+                "def validate_token(token):\n    return verify_signature(token)",
+            ),
+        ],
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0]["file_path"] == "src/auth.py"
+    assert chunks[0]["start_line"] == 1
+
+
+def test_rag_rejects_empty_retrieval_without_calling_the_model(monkeypatch):
+    async def fake_embeddings(*_args, **_kwargs):
+        return [[0.0] * 1024]
+
+    monkeypatch.setattr(hybrid_rag.nim_router, "embed_texts", fake_embeddings)
+    monkeypatch.setattr(
+        hybrid_rag.zilliz_store, "hybrid_rrf_search", lambda **_kwargs: []
+    )
+
+    async def run_test():
+        with pytest.raises(RuntimeError, match="No relevant indexed repository source"):
+            async for _ in hybrid_rag.stream_temporal_codebase_rag(
+                repo_id="test-repo",
+                query="explain this function",
+                valid_files={"src/main.py"},
+            ):
+                pass
+
+    asyncio.run(run_test())
+
+
+def test_embeddings_fail_closed_without_nim(monkeypatch):
+    monkeypatch.setattr("app.engine.nim_router.settings.NVIDIA_API_KEY", "")
+
+    with pytest.raises(RuntimeError, match="embeddings are not configured"):
+        asyncio.run(NvidiaNimRouter().embed_texts(["real source code"]))
 
 
 def test_tc03_reverse_bfs_blast_zones_and_pr_markdown():

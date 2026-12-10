@@ -1,4 +1,3 @@
-# Placeholder: backend/app/security/sandbox.py
 """
 Zero-Execution Sandbox & OWASP LLM01 Prompt-Injection Defense:
 1. Clones into an ephemeral `/tmp/chronograph_sandbox_{uuid}` with hooks & symlinks disabled.

@@ -2,7 +2,12 @@
 
 import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { ingestRepository, type ProgressEvent } from "@/core/api";
+import {
+  ApiError,
+  ingestRepository,
+  toUserFacingError,
+  type ProgressEvent,
+} from "@/core/api";
 import { Button, MaterialIcon } from "@/core/ui";
 
 const STEPS = [
@@ -52,18 +57,30 @@ export function IngestionModal({
         repositoryUrl,
         (event: ProgressEvent) => {
           if (event.step === "FAILED") {
-            throw new Error(event.detail || "Repository analysis failed.");
+            throw new ApiError(
+              "Repository analysis couldn't finish. Please retry; if it continues, ask your administrator for help.",
+            );
           }
-          setCurrent(stepIndex(event.step));
+          const activeStep = stepIndex(event.step);
+          setCurrent(activeStep);
           setPct(event.pct);
-          setDetail(event.detail);
+          setDetail(
+            event.step === "READY"
+              ? "Repository analysis is ready."
+              : `Running ${STEPS[activeStep].label.toLowerCase()}…`,
+          );
         },
         controller.signal,
       );
       onComplete(result.repoId);
     } catch (caught) {
       if (!controller.signal.aborted) {
-        setError(caught instanceof Error ? caught.message : "Ingestion failed.");
+        setError(
+          toUserFacingError(
+            caught,
+            "Repository analysis couldn't finish. Please try again.",
+          ),
+        );
       }
     } finally {
       controllerRef.current = null;

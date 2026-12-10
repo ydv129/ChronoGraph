@@ -4,7 +4,11 @@ import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import type { OnMount } from "@monaco-editor/react";
 import type { editor as MonacoEditorTypes } from "monaco-editor";
-import { fetchRepositoryFile, type RepositoryFile } from "@/core/api";
+import {
+  fetchRepositoryFile,
+  toUserFacingError,
+  type RepositoryFile,
+} from "@/core/api";
 import { useSyncBus } from "@/core/syncBus";
 import { Badge, Button, Card, Collapsible, MaterialIcon } from "@/core/ui";
 
@@ -51,7 +55,12 @@ export function CodeEditorPane({ repositoryId }: { repositoryId: string }) {
       })
       .catch((caught: unknown) => {
         if (!controller.signal.aborted) {
-          setError(caught instanceof Error ? caught.message : "Could not load file.");
+          setError(
+            toUserFacingError(
+              caught,
+              "The source file couldn't be loaded. Select another graph node or retry.",
+            ),
+          );
         }
       });
     return () => controller.abort();

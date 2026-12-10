@@ -6,8 +6,10 @@ Hybrid Codebase RAG Engine:
 4. Sandboxes code inside `<untrusted_repo_context>` XML tags (OWASP LLM01).
 5. Streams grounded responses with verified `[file:start-end]` citation pills.
 """
+import asyncio
 from typing import AsyncGenerator
 
+from app.core.config import logger
 from app.db.zilliz import zilliz_store
 from app.engine.nim_router import nim_router
 from app.security.sandbox import sanitize_llm_citations, wrap_untrusted_code_xml
@@ -31,16 +33,35 @@ async def stream_temporal_codebase_rag(
     query_vectors = await nim_router.embed_texts([query], input_type="query")
     dense_query = query_vectors[0]
 
-    candidates = zilliz_store.hybrid_rrf_search(
-        repo_id=repo_id,
-        dense_query_vec=dense_query,
-        query_text=query,
-        top_k=12,
-    )
+    try:
+        candidates = await asyncio.wait_for(
+            asyncio.to_thread(
+                zilliz_store.hybrid_rrf_search,
+                repo_id=repo_id,
+                dense_query_vec=dense_query,
+                query_text=query,
+                top_k=12,
+            ),
+            timeout=8,
+        )
+    except TimeoutError:
+        logger.warning("Zilliz search timed out; trying repository-local lexical retrieval.")
+        candidates = []
+    except Exception as exc:
+        logger.warning(
+            "Zilliz search failed (%s); trying repository-local lexical retrieval.",
+            type(exc).__name__,
+        )
+        candidates = []
+    candidates = [chunk for chunk in candidates if chunk.get("file_path") in valid_files]
     if not candidates and fallback_chunks:
         candidates = fallback_chunks[:6]
+    if not candidates:
+        raise RuntimeError("No relevant indexed repository source was found.")
 
     top_chunks = await nim_router.rerank_chunks(query=query, chunks=candidates, top_n=5)
+    if not top_chunks:
+        raise RuntimeError("Repository search returned no usable source chunks.")
     xml_context = wrap_untrusted_code_xml(top_chunks)
     user_prompt = f"{xml_context}\n\nDEVELOPER QUESTION: {query}"
 

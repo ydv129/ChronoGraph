@@ -1,7 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { streamChat } from "@/core/api";
+import {
+  sanitizeChatInput,
+  streamChat,
+  toUserFacingError,
+} from "@/core/api";
 import { useSyncBus } from "@/core/syncBus";
 import { Button, MaterialIcon } from "@/core/ui";
 
@@ -93,9 +97,11 @@ function SafeAnswer({ text }: { text: string }) {
 
 export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
   const [input, setInput] = useState("");
+  const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const selectedNodeId = useSyncBus((state) => state.selectedNodeId);
   const selectedModel = useSyncBus((state) => state.selectedModel);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -104,21 +110,41 @@ export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
 
   useEffect(() => {
     scrollToBottom();
-  }, [answer, scrollToBottom]);
+  }, [answer, error, loading, question, scrollToBottom]);
 
   useEffect(() => () => controllerRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!loading) return;
+    const timer = window.setInterval(
+      () => setElapsedSeconds((seconds) => seconds + 1),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [loading]);
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
     setAnswer("");
+    let cleanMessage: string;
+    try {
+      cleanMessage = sanitizeChatInput(input);
+    } catch (caught) {
+      setError(
+        toUserFacingError(caught, "Check your question and try again."),
+      );
+      return;
+    }
+    setQuestion(cleanMessage);
+    setElapsedSeconds(0);
     const controller = new AbortController();
     controllerRef.current = controller;
     setLoading(true);
     try {
       await streamChat(
         repositoryId,
-        input,
+        cleanMessage,
         (token) => setAnswer((current) => current + token),
         {
           signal: controller.signal,
@@ -129,7 +155,16 @@ export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
       setInput("");
     } catch (caught) {
       if (!controller.signal.aborted) {
-        setError(caught instanceof Error ? caught.message : "Chat request failed.");
+        if (caught instanceof Error && caught.name === "TimeoutError") {
+          setError("The answer is taking longer than expected. Please try again.");
+        } else {
+          setError(
+            toUserFacingError(
+              caught,
+              "ChronoGraph couldn't complete the answer. Please try again.",
+            ),
+          );
+        }
       }
     } finally {
       setLoading(false);
@@ -153,8 +188,38 @@ export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
             <MaterialIcon name="account_tree" /> Focus: {selectedNodeId}
           </div>
         )}
+        {question && (
+          <div
+            style={{
+              margin: "16px 0 12px auto",
+              maxWidth: "92%",
+              padding: "10px 12px",
+              border: "1px solid rgba(51,65,85,.8)",
+              borderRadius: 10,
+              background: "rgba(15,23,42,.72)",
+              color: "#e2e8f0",
+              fontSize: 12,
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {question}
+          </div>
+        )}
         {answer && <SafeAnswer text={answer} />}
-        {loading && !answer && <div className="muted" style={{ fontSize: 12 }}>Thinking…</div>}
+        {loading && (
+          <div role="status" className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+            <MaterialIcon name="progress_activity" />{" "}
+            {answer
+              ? "Receiving repository-grounded response…"
+              : "Searching indexed code and waiting for the selected model…"}
+            {elapsedSeconds >= 15 && (
+              <span>
+                {" "}Still working ({elapsedSeconds}s). The answer will appear here when ready.
+              </span>
+            )}
+          </div>
+        )}
         {error && <p role="alert" style={{ color: "#fda4af", fontSize: 12 }}>{error}</p>}
         <div ref={bottomRef} />
       </div>
@@ -166,7 +231,7 @@ export function TemporalChatTab({ repositoryId }: { repositoryId: string }) {
           placeholder="Ask about dependencies, ownership, or a code path…"
           aria-label="Ask ChronoGraph"
           rows={3}
-          maxLength={4000}
+          maxLength={1500}
           style={{ resize: "vertical", fontSize: 12, lineHeight: 1.5 }}
         />
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>

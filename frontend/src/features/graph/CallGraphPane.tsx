@@ -17,6 +17,7 @@ import "@xyflow/react/dist/style.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchCallGraph,
+  toUserFacingError,
   type GraphEdge,
   type GraphNode,
 } from "@/core/api";
@@ -153,13 +154,56 @@ function AstFunctionNode({ data, selected }: NodeProps<AstFlowNode>) {
 }
 
 const nodeTypes = { astFunction: AstFunctionNode };
-const FILTERS: Array<{ value: GraphFilterMode; label: string }> = [
-  { value: "ALL", label: "All" },
-  { value: "HOTSPOTS", label: "🔥 Hotspots" },
-  { value: "DEAD_CODE", label: "💀 Dead" },
-  { value: "CYCLES", label: "🔄 Cycles" },
-  { value: "BOUNDARY", label: "🔗 Routes" },
+const FILTERS: Array<{ value: GraphFilterMode; label: string; title: string }> = [
+  { value: "ALL", label: "All", title: "Show every function in the indexed call graph." },
+  {
+    value: "HOTSPOTS",
+    label: "🔥 Hotspots",
+    title: "High-churn functions need at least three history commits; high fan-in needs at least two.",
+  },
+  { value: "DEAD_CODE", label: "💀 Dead", title: "Unreferenced functions after entry-point and test exclusions." },
+  { value: "CYCLES", label: "🔄 Cycles", title: "Functions participating in a recursive call cycle." },
+  { value: "BOUNDARY", label: "🔗 Routes", title: "Functions linked to a frontend or backend route." },
 ];
+
+export function GraphFilterNav() {
+  const filterMode = useSyncBus((state) => state.filterMode);
+  const counts = useSyncBus((state) => state.graphFilterCounts);
+  const setFilterMode = useSyncBus((state) => state.setFilterMode);
+
+  return (
+    <nav
+      aria-label="Call graph filters"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 3,
+        flex: "1 1 420px",
+        minWidth: 0,
+        overflowX: "auto",
+        padding: 4,
+        border: "1px solid rgba(51,65,85,.72)",
+        borderRadius: 9,
+        background: "rgba(15,23,42,.7)",
+        scrollbarWidth: "thin",
+      }}
+    >
+      {FILTERS.map((filter) => (
+        <button
+          key={filter.value}
+          type="button"
+          onClick={() => setFilterMode(filter.value)}
+          title={filter.title}
+          aria-pressed={filterMode === filter.value}
+          style={filterButtonStyle(filterMode === filter.value)}
+        >
+          {filter.label}
+          <span style={{ opacity: 0.7 }}>({counts[filter.value]})</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
 
 export function CallGraphPane({
   repositoryId,
@@ -184,7 +228,7 @@ export function CallGraphPane({
   const requestId = useRef(0);
   const selectGraphNode = useSyncBus((state) => state.selectGraphNode);
   const filterMode = useSyncBus((state) => state.filterMode);
-  const setFilterMode = useSyncBus((state) => state.setFilterMode);
+  const setGraphFilterCounts = useSyncBus((state) => state.setGraphFilterCounts);
 
   useEffect(() => {
     if (initialNodes) {
@@ -208,9 +252,10 @@ export function CallGraphPane({
       .catch((caught: unknown) => {
         if (!controller.signal.aborted) {
           setError(
-            caught instanceof Error
-              ? caught.message
-              : "Call graph request failed.",
+            toUserFacingError(
+              caught,
+              "The call graph couldn't be loaded. Refresh the workspace and try again.",
+            ),
           );
         }
       })
@@ -235,6 +280,21 @@ export function CallGraphPane({
     }
     return graphNodes;
   }, [filterMode, graphNodes]);
+
+  const filterCounts = useMemo(
+    () => ({
+      ALL: graphNodes.length,
+      HOTSPOTS: graphNodes.filter((node) => node.is_hotspot).length,
+      DEAD_CODE: graphNodes.filter((node) => node.is_dead_code).length,
+      CYCLES: graphNodes.filter((node) => node.in_cycle).length,
+      BOUNDARY: graphNodes.filter((node) => Boolean(node.boundary_route)).length,
+    }),
+    [graphNodes],
+  );
+
+  useEffect(() => {
+    setGraphFilterCounts(filterCounts);
+  }, [filterCounts, setGraphFilterCounts]);
 
   const filteredEdges = useMemo(() => {
     const nodeIds = new Set(filteredNodes.map((node) => node.id));
@@ -261,7 +321,7 @@ export function CallGraphPane({
     worker.onmessage = ({ data }: MessageEvent<WorkerLayoutResponse>) => {
       if (data.requestId !== requestId.current) return;
       if (data.error || !data.positions) {
-        setError(data.error ?? "Graph layout returned no positions.");
+        setError("The graph layout couldn't be completed. Refresh the workspace and try again.");
         setLayouting(false);
         worker.terminate();
         return;
@@ -275,9 +335,7 @@ export function CallGraphPane({
         return position ? [{ node, position }] : [];
       });
       if (positionedNodes.length !== filteredNodes.length) {
-        setError(
-          `Graph layout omitted ${filteredNodes.length - positionedNodes.length} node position(s).`,
-        );
+        setError("Some graph nodes couldn't be arranged. Refresh the workspace and try again.");
         setLayouting(false);
         worker.terminate();
         return;
@@ -287,7 +345,7 @@ export function CallGraphPane({
           !Number.isFinite(position.x) || !Number.isFinite(position.y),
       );
       if (invalidPosition) {
-        setError("Graph layout returned an invalid node position.");
+        setError("The graph layout couldn't be completed. Refresh the workspace and try again.");
         setLayouting(false);
         worker.terminate();
         return;
@@ -317,9 +375,9 @@ export function CallGraphPane({
       setLayouting(false);
       worker.terminate();
     };
-    worker.onerror = (event) => {
+    worker.onerror = () => {
       if (currentRequestId !== requestId.current) return;
-      setError(`Graph layout worker failed: ${event.message}`);
+      setError("The graph layout couldn't be completed. Refresh the workspace and try again.");
       setLayouting(false);
       worker.terminate();
     };
@@ -350,37 +408,6 @@ export function CallGraphPane({
         background: "#020617",
       }}
     >
-      <div
-        style={{
-          position: "absolute",
-          top: 12,
-          left: 12,
-          zIndex: 10,
-          display: "flex",
-          alignItems: "center",
-          gap: 4,
-          padding: 5,
-          background: "rgba(15,23,42,.92)",
-          backdropFilter: "blur(10px)",
-          border: "1px solid #1e293b",
-          borderRadius: 9,
-        }}
-      >
-        {FILTERS.map((filter) => (
-          <button
-            key={filter.value}
-            type="button"
-            onClick={() => setFilterMode(filter.value)}
-            style={filterButtonStyle(filterMode === filter.value)}
-          >
-            {filter.label}
-            {filter.value === "ALL" && (
-              <span style={{ opacity: 0.7 }}>({graphNodes.length})</span>
-            )}
-          </button>
-        ))}
-      </div>
-
       {(layouting || loading) && (
         <div
           style={{
@@ -431,6 +458,36 @@ export function CallGraphPane({
           }}
         >
           No call graph is available yet.
+        </div>
+      )}
+      {!loading && !error && graphNodes.length > 0 && filteredNodes.length === 0 && (
+        <div
+          role="status"
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "grid",
+            alignContent: "center",
+            justifyItems: "center",
+            gap: 8,
+            padding: 24,
+            color: "#94a3b8",
+            textAlign: "center",
+            fontSize: 12,
+          }}
+        >
+          <strong style={{ color: "#cbd5e1" }}>
+            {filterMode === "HOTSPOTS"
+              ? "No high-churn hotspots detected"
+              : filterMode === "CYCLES"
+                ? "No cycles detected in this graph"
+                : "No matching functions"}
+          </strong>
+          <span>
+            {filterMode === "HOTSPOTS"
+              ? "Hotspot flags require sufficient function history; they are not inferred from fan-in alone."
+              : "This filter shows only functions that match the selected graph flag."}
+          </span>
         </div>
       )}
       {!error && nodes.length > 0 && (

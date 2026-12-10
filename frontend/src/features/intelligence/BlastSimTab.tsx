@@ -2,7 +2,11 @@
 
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { fetchBlastRadius, type BlastRadius } from "@/core/api";
+import {
+  fetchBlastRadius,
+  toUserFacingError,
+  type BlastRadius,
+} from "@/core/api";
 import { useSyncBus, type BlastZone } from "@/core/syncBus";
 import { Button, MaterialIcon } from "@/core/ui";
 
@@ -44,7 +48,12 @@ export function BlastSimTab({ repositoryId }: { repositoryId: string }) {
       });
       setBlastZones(selectedNodeId, zones);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Blast-radius analysis failed.");
+      setError(
+        toUserFacingError(
+          caught,
+          "The impact analysis couldn't be completed. Please retry.",
+        ),
+      );
     } finally {
       setLoading(false);
     }

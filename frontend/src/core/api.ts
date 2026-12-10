@@ -25,17 +25,56 @@ export class ApiError extends Error {
   }
 }
 
+export class UserInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserInputError";
+  }
+}
+
+export function toUserFacingError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError || error instanceof UserInputError) {
+    return error.message;
+  }
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return "That took longer than expected. Please try again.";
+  }
+  return fallback;
+}
+
+function requestFailureMessage(status: number): string {
+  if (status === 400 || status === 422) {
+    return "Some of the details need attention. Check the URL or input and try again.";
+  }
+  if (status === 401 || status === 403) {
+    return "You don't have permission to complete that action.";
+  }
+  if (status === 404) {
+    return "That repository data isn't available. Analyze the repository again and retry.";
+  }
+  if (status === 409) {
+    return "This repository is already being processed. Wait a moment and retry.";
+  }
+  if (status === 413) {
+    return "This repository exceeds the supported analysis size.";
+  }
+  if (status === 429) {
+    return "You've reached the request limit. Wait a little and try again.";
+  }
+  return "ChronoGraph couldn't complete that request. Please try again shortly.";
+}
+
 export function sanitizeRepositoryUrl(value: string): string {
   if (CONTROL_CHARACTERS.test(value)) {
-    throw new Error("Repository URL cannot contain control characters.");
+    throw new UserInputError("Repository URL cannot contain control characters.");
   }
   const url = value.trim();
   if (!url || BLOCKED_SCHEMES.test(url)) {
-    throw new Error("Enter a public GitHub repository URL.");
+    throw new UserInputError("Enter a public GitHub repository URL.");
   }
   const match = GITHUB_REPOSITORY_URL.exec(url);
   if (!match) {
-    throw new Error("Use https://github.com/owner/repository.");
+    throw new UserInputError("Use https://github.com/owner/repository.");
   }
   const hostPart = url.slice("https://".length).split("/")[0].toLowerCase();
   if (
@@ -45,7 +84,7 @@ export function sanitizeRepositoryUrl(value: string): string {
     /^10\./.test(hostPart) ||
     /^192\.168\./.test(hostPart)
   ) {
-    throw new Error("Private and local repository hosts are not supported.");
+    throw new UserInputError("Private and local repository hosts are not supported.");
   }
   return `https://github.com/${match[1]}/${match[2]}`;
 }
@@ -62,18 +101,18 @@ function stripMarkup(value: string): string {
 
 export function sanitizeChatInput(value: string): string {
   const result = stripMarkup(value);
-  if (!result) throw new Error("Enter a question before sending.");
+  if (!result) throw new UserInputError("Enter a question before sending.");
   if (result.length > 1500) {
-    throw new Error("Questions must be 1,500 characters or fewer.");
+    throw new UserInputError("Questions must be 1,500 characters or fewer.");
   }
   return result;
 }
 
 export function sanitizeBlastInput(value: string): string {
   const result = stripMarkup(value);
-  if (!result) throw new Error("Describe the proposed change first.");
+  if (!result) throw new UserInputError("Describe the proposed change first.");
   if (result.length > 8000) {
-    throw new Error("Change descriptions must be 8,000 characters or fewer.");
+    throw new UserInputError("Change descriptions must be 8,000 characters or fewer.");
   }
   return result;
 }
@@ -154,17 +193,6 @@ const BlastRadiusSchema = z
   .strict();
 export type BlastRadius = z.infer<typeof BlastRadiusSchema>;
 
-const SystemPulseSchema = z
-  .object({
-    status: z.enum(["OPERATIONAL", "DEGRADED", "OFFLINE"]),
-    execution_policy: z.string(),
-    active_nim_models: z.array(z.string()),
-    co_located_region: z.string(),
-  })
-  .strict();
-
-export type SystemPulse = z.infer<typeof SystemPulseSchema>;
-
 export interface IngestResult {
   jobId: string;
   repoId: string;
@@ -185,29 +213,17 @@ async function request(
       },
     });
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw error;
+    if (
+      error instanceof Error &&
+      (error.name === "AbortError" || error.name === "TimeoutError")
+    ) {
+      throw error;
+    }
     throw new ApiError("ChronoGraph API is unreachable.");
   }
   if (!response.ok) {
-    let message = `Request failed (${response.status}).`;
-    if (response.status < 500) {
-      const body = await response.text();
-      try {
-        const parsed: unknown = JSON.parse(body);
-        const detail = z
-          .object({ detail: z.string() })
-          .passthrough()
-          .safeParse(parsed);
-        if (detail.success) message = detail.data.detail;
-      } catch {
-        if (body && !body.trimStart().startsWith("<")) {
-          message = body.slice(0, 250);
-        }
-      }
-    } else {
-      await response.body?.cancel();
-    }
-    throw new ApiError(message, response.status);
+    await response.body?.cancel();
+    throw new ApiError(requestFailureMessage(response.status), response.status);
   }
   return response;
 }
@@ -217,7 +233,9 @@ async function readSse(
   onEvent: (event: ProgressEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (!response.body) throw new ApiError("The progress stream is unavailable.");
+  if (!response.body) {
+    throw new ApiError("Could not track repository analysis. Please retry.");
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -240,11 +258,11 @@ async function readSse(
         try {
           parsed = JSON.parse(data);
         } catch {
-          throw new ApiError("The progress stream returned invalid JSON.");
+          throw new ApiError("Repository analysis returned an unexpected response.");
         }
         const event = ProgressSchema.safeParse(parsed);
         if (!event.success) {
-          throw new ApiError("The progress stream returned an invalid event.");
+          throw new ApiError("Repository analysis returned an unexpected response.");
         }
         onEvent(event.data);
       }
@@ -267,13 +285,13 @@ export async function ingestRepository(
   });
   if (response.headers.get("content-type")?.includes("text/event-stream")) {
     await readSse(response, onProgress, signal);
-    throw new ApiError("Ingestion stream ended without a repository result.");
+    throw new ApiError("Repository analysis didn't finish. Please retry.");
   }
   const result = (await response.json()) as Record<string, unknown>;
   const jobId = result.job_id ?? result.jobId;
   const repoId = result.repo_id ?? result.repository_id ?? result.repoId;
   if (typeof jobId !== "string" || typeof repoId !== "string") {
-    throw new ApiError("Ingestion response did not include job and repository IDs.");
+    throw new ApiError("Repository analysis couldn't start. Please retry.");
   }
   const eventsResponse = await request(
     `/jobs/${encodeURIComponent(jobId)}/events`,
@@ -363,11 +381,10 @@ export async function fetchBlastRadius(
   return BlastRadiusSchema.parse(await response.json());
 }
 
-export async function fetchSystemPulse(
-  signal?: AbortSignal,
-): Promise<SystemPulse> {
-  const response = await request("/system/pulse", { signal });
-  return SystemPulseSchema.parse(await response.json());
+export async function syncRepositoryDelta(repoId: string): Promise<void> {
+  await request(`/repos/${encodeURIComponent(repoId)}/sync`, {
+    method: "POST",
+  });
 }
 
 export async function streamChat(
@@ -380,6 +397,10 @@ export async function streamChat(
     selectedNodeId: string | null;
   },
 ): Promise<void> {
+  const timeoutSignal = AbortSignal.timeout(95_000);
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
   const response = await request(
     `/repos/${encodeURIComponent(repoId)}/chat`,
     {
@@ -393,40 +414,68 @@ export async function streamChat(
         preferred_model: modelId(options.model),
       }),
       headers: { Accept: "text/event-stream" },
-      signal: options.signal,
+      signal,
     },
   );
-  if (!response.body) throw new ApiError("The chat stream is unavailable.");
+  if (!response.body) {
+    throw new ApiError("Chat is temporarily unavailable. Please retry.");
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedToken = false;
+  let receivedDone = false;
+  const consumeEvent = (rawEvent: string) => {
+    const lines = rawEvent.split(/\r?\n/);
+    const eventType = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .join("\n");
+    if (!data) return;
+    if (data === "[DONE]") {
+      receivedDone = true;
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      throw new ApiError("Chat returned an unexpected response. Please try again.");
+    }
+    if (eventType === "error") {
+      throw new ApiError(
+        "ChronoGraph couldn't answer from the indexed repository. Please try again shortly.",
+      );
+    }
+    const tokenEvent = z.object({ token: z.string() }).strict().safeParse(parsed);
+    if (!tokenEvent.success) {
+      throw new ApiError("Chat returned an unexpected response. Please try again.");
+    }
+    if (tokenEvent.data.token) {
+      receivedToken = true;
+      onToken(tokenEvent.data.token);
+    }
+  };
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) consumeEvent(buffer);
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const events = buffer.split(/\r?\n\r?\n/);
       buffer = events.pop() ?? "";
-      for (const event of events) {
-        const data = event
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trim())
-          .join("\n");
-        if (data && data !== "[DONE]") {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(data);
-          } catch {
-            throw new ApiError("The chat stream returned invalid JSON.");
-          }
-          const event = z.object({ token: z.string() }).strict().safeParse(parsed);
-          if (!event.success) {
-            throw new ApiError("The chat stream returned an invalid token event.");
-          }
-          onToken(event.data.token);
-        }
-      }
+      for (const event of events) consumeEvent(event);
+    }
+    if (!receivedDone) {
+      throw new ApiError("The answer was interrupted. Please try again.");
+    }
+    if (!receivedToken) {
+      throw new ApiError("No answer was received. Please try again.");
     }
   } finally {
     reader.releaseLock();

@@ -75,9 +75,11 @@ def _extract_identifier_name(node: Any, source_bytes: bytes) -> str:
 
 def _collect_calls_in_subtree(node: Any, source_bytes: bytes) -> set[str]:
     calls: set[str] = set()
-    stack = [node]
+    stack = [(node, True)]
     while stack:
-        curr = stack.pop()
+        curr, is_root = stack.pop()
+        if not is_root and curr.type in FUNC_NODE_TYPES:
+            continue
         if curr.type in CALL_NODE_TYPES and curr.children:
             callee_node = curr.children[0]
             raw_callee = source_bytes[callee_node.start_byte : callee_node.end_byte].decode(
@@ -86,7 +88,7 @@ def _collect_calls_in_subtree(node: Any, source_bytes: bytes) -> set[str]:
             clean_name = raw_callee.split(".")[-1].strip()
             if clean_name and clean_name.isidentifier():
                 calls.add(clean_name)
-        stack.extend(curr.children)
+        stack.extend((child, False) for child in curr.children)
     return calls
 
 
@@ -188,7 +190,7 @@ def build_repository_ast_and_callgraph(
                     commits, blame_str, bus_warn, is_hot = (
                         extract_function_temporal_blame(repo_dir, rel_path, start_line, end_line)
                         if repo_dir and (repo_dir / ".git").exists()
-                        else ([], "Static test snapshot", None, False)
+                        else ([], "Git history unavailable", None, False)
                     )
 
                     node_dto = GraphNodeDTO(
@@ -244,8 +246,6 @@ def build_repository_ast_and_callgraph(
             # Priority 3: Unique function name across entire repository
             matched_targets: list[str] = []
             for cand_id in candidate_ids:
-                if cand_id == caller_id:
-                    continue
                 cand_file = nodes_by_id[cand_id].file_path
                 cand_stem = Path(cand_file).stem
                 if (
@@ -310,7 +310,7 @@ def build_repository_ast_and_callgraph(
         if node.in_degree >= 3 and len(node.git_blame) >= 2:
             node.is_hotspot = True
 
-    cycle_nodes = _detect_tarjan_cycles(list(nodes_by_id.keys()), adj_list)
+    cycle_nodes = detect_cycle_node_ids(list(nodes_by_id.keys()), adj_list)
     for cid in cycle_nodes:
         nodes_by_id[cid].in_cycle = True
 
@@ -326,10 +326,9 @@ def build_repository_ast_and_callgraph(
     )
 
 
-def _detect_tarjan_cycles(node_ids: list[str], adj: dict[str, list[str]]) -> set[str]:
+def detect_cycle_node_ids(node_ids: list[str], adj: dict[str, list[str]]) -> set[str]:
     """
-    Tarjan's Strongly Connected Components (SCC) algorithm in O(V + E).
-    Any SCC with >1 node is a circular dependency cycle!
+    Tarjan's SCC algorithm in O(V + E), including recursive self-loops.
     """
     index = 0
     indices: dict[str, int] = {}
@@ -361,7 +360,7 @@ def _detect_tarjan_cycles(node_ids: list[str], adj: dict[str, list[str]]) -> set
                 scc.append(w)
                 if w == v:
                     break
-            if len(scc) > 1:
+            if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], [])):
                 in_cycle_nodes.update(scc)
 
     for nid in node_ids:

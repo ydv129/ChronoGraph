@@ -3,6 +3,7 @@ Versioned Enterprise REST & SSE Streaming Controllers (`/api/v1`).
 """
 import asyncio
 import json
+import re
 import uuid
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -10,7 +11,7 @@ from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.pipeline import execute_ingestion_pipeline
-from app.core.config import settings
+from app.core.config import logger
 from app.core.schemas import (
     BlastRadiusRequest,
     BlastRadiusResponse,
@@ -21,11 +22,78 @@ from app.core.schemas import (
 )
 from app.db.neon import CallGraph, FileRegistry, Repository, get_db_session
 from app.db.redis import redis_manager
+from app.engine.ast_graph import detect_cycle_node_ids
 from app.engine.blast_bfs import simulate_static_blast_radius
 from app.engine.hybrid_rag import stream_temporal_codebase_rag
 from app.security.guards import enforce_ip_quota, sanitize_github_url, verify_repo_size_limit
 
 router = APIRouter(prefix="/api/v1")
+_CHAT_STOP_WORDS = {
+    "about", "after", "all", "and", "are", "does", "for", "from", "how",
+    "into", "its", "the", "this", "what", "when", "where", "which", "with",
+}
+
+
+def _apply_cycle_flags(payload: dict) -> dict:
+    adjacency: dict[str, list[str]] = {}
+    for edge in payload["edges"]:
+        adjacency.setdefault(edge["source"], []).append(edge["target"])
+    cycle_ids = detect_cycle_node_ids(
+        [node["id"] for node in payload["nodes"]], adjacency
+    )
+    for node in payload["nodes"]:
+        node["in_cycle"] = node["id"] in cycle_ids
+    payload["cycle_count"] = len(cycle_ids)
+    return payload
+
+
+def _select_fallback_chunks(
+    query: str, rows: list[tuple[str, str]], limit: int = 6
+) -> list[dict]:
+    terms = {
+        term
+        for term in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]{2,}", query.lower())
+        if term not in _CHAT_STOP_WORDS
+    }
+    if not terms:
+        return []
+
+    ranked_chunks: list[tuple[int, str, dict]] = []
+    for file_path, content in rows:
+        lines = content.splitlines()
+        line_scores = [
+            len(terms.intersection(re.findall(r"[a-zA-Z_][a-zA-Z0-9_]{2,}", line.lower())))
+            for line in lines
+        ]
+        path_matches = len(
+            terms.intersection(
+                re.findall(r"[a-zA-Z_][a-zA-Z0-9_]{2,}", file_path.lower())
+            )
+        )
+        score = sum(line_scores) + path_matches * 3
+        if score == 0:
+            continue
+
+        best_line = max(range(len(line_scores)), key=line_scores.__getitem__, default=0)
+        start = max(0, best_line - 12)
+        snippet = "\n".join(lines[start : start + 35])[:1500]
+        ranked_chunks.append(
+            (
+                score,
+                file_path,
+                {
+                    "file_path": file_path,
+                    "function_name": "module",
+                    "start_line": start + 1,
+                    "end_line": start + max(1, len(snippet.splitlines())),
+                    "code_snippet": snippet,
+                    "git_blame_summary": "Indexed file; lexical fallback",
+                },
+            )
+        )
+
+    ranked_chunks.sort(key=lambda item: (-item[0], item[1]))
+    return [chunk for _, _, chunk in ranked_chunks[:limit]]
 
 
 @router.post("/repos/ingest", response_model=RepoIngestResponse, status_code=202)
@@ -156,7 +224,7 @@ async def get_repository_call_graph(
 ) -> CallGraphResponse:
     cached = await redis_manager.get_cached_graph(str(repo_id))
     if cached:
-        return CallGraphResponse(**cached)
+        return CallGraphResponse(**_apply_cycle_flags(cached))
 
     repo = (
         await session.execute(
@@ -179,9 +247,10 @@ async def get_repository_call_graph(
         "latest_commit_sha": repo.latest_commit_sha,
         "dead_code_count": repo.dead_code_count,
         "cycle_count": repo.cycle_count,
-        "nodes": cg.nodes,
-        "edges": cg.edges,
+        "nodes": [dict(node) for node in cg.nodes],
+        "edges": [dict(edge) for edge in cg.edges],
     }
+    _apply_cycle_flags(payload)
     await redis_manager.cache_graph(str(repo_id), payload)
     return CallGraphResponse(**payload)
 
@@ -221,30 +290,36 @@ async def temporal_codebase_chat(
     )
     rows = files_res.all()
     valid_files = {r[0] for r in rows}
-    fallback_chunks = [
-        {
-            "file_path": r[0],
-            "function_name": "module",
-            "start_line": 1,
-            "end_line": 60,
-            "code_snippet": r[1][:1500],
-            "git_blame_summary": "Indexed file",
-        }
-        for r in rows[:5]
-    ]
+    fallback_chunks = _select_fallback_chunks(payload.query, rows)
 
     async def _sse_chat():
-        async for token in stream_temporal_codebase_rag(
-            repo_id=str(repo_id),
-            query=payload.query,
-            valid_files=valid_files,
-            preferred_model=payload.preferred_model,
-            fallback_chunks=fallback_chunks,
-        ):
-            yield f"data: {json.dumps({'token': token})}\n\n"
-        yield "data: [DONE]\n\n"
+        try:
+            async for token in stream_temporal_codebase_rag(
+                repo_id=str(repo_id),
+                query=payload.query,
+                valid_files=valid_files,
+                preferred_model=payload.preferred_model,
+                fallback_chunks=fallback_chunks,
+            ):
+                yield f"data: {json.dumps({'token': token})}\n\n"
+            yield "data: [DONE]\n\n"
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Chat stream failed for repository %s", repo_id)
+            error = {
+                "error": (
+                    "Chat could not complete. Check that the repository search index "
+                    "and NVIDIA NIM are configured, then retry."
+                )
+            }
+            yield f"event: error\ndata: {json.dumps(error)}\n\n"
 
-    return StreamingResponse(_sse_chat(), media_type="text/event-stream")
+    return StreamingResponse(
+        _sse_chat(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/repos/{repo_id}/blast-radius", response_model=BlastRadiusResponse)
@@ -296,20 +371,3 @@ async def run_blast_radius_simulation(
         caller_code_chunks=caller_chunks[:6],
         preferred_model=payload.preferred_model,
     )
-
-
-@router.get("/system/pulse")
-async def get_public_system_pulse() -> dict:
-    """Read-only public SRE & NVIDIA NIM status widget for the Next.js landing page."""
-    return {
-        "status": "OPERATIONAL",
-        "execution_policy": "ZERO_CODE_EXECUTION_STATIC_AST",
-        "active_nim_models": [
-            settings.NIM_MODEL_GOOGLE_OPEN,
-            settings.NIM_MODEL_CODING_AGENT,
-            settings.NIM_MODEL_DEEP_REASONING,
-            settings.NIM_MODEL_EMBEDDING,
-            settings.NIM_MODEL_RERANKER,
-        ],
-        "co_located_region": "aws-eu-central-1",
-    }
